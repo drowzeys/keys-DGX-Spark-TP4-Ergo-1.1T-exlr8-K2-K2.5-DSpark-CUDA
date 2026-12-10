@@ -29,11 +29,33 @@ folders, start and stop the four ranks and benchmark them, and the measured resu
 [TensorFold](https://github.com/ashhart/TensorFold).** The main-branch quant was computed on
 [Campfire](https://campfire.kindlingai.dev) by its contributors (keys among them).
 
+## Fastest K2.5 settings
+
+The K2.5 recipe's defaults (`scripts/common.sh` with `CKPT=k25`; set by `scripts/serve.sh` and `scripts/bench_gen.sh`)
+are the fastest measured DSpark settings: the draft packed as **Q8** instead of Q4, **8** verify rows, adaptive rows
+on, confidence 0.5:
+
+```bash
+ERGO_SPEC_FMT=q8
+ERGO_SPEC_ROWS=8
+ERGO_SPEC_ADAPT=1
+ERGO_SPEC_CONF=0.5
+```
+
+Measured at 16K on four Sparks, the same 8 prompts ([`results/k25/RESULTS-k25-draft.md`](results/k25/RESULTS-k25-draft.md)):
+DSpark prose **25.64** tok/s, code **35.13** tok/s (Q4, 7 rows, the v1.0 settings: 24.61 / 33.52). Most of the gain is
+the Q8 draft (Q8 with 7 rows: 25.48 / 34.80); 8 rows over 7 adds +0.6 % prose / +0.9 % code in a single run, within
+noise. Adaptive rows off was best on code (35.56) but worst on prose (24.73), so it stays on. The Q8 draft takes
++0.35 GiB a rank. Back to v1.0's settings: `ERGO_SPEC_FMT=q4 ERGO_SPEC_ROWS=7` (environment or `cluster.env`).
+The 640K serve with the Q8 draft is being verified now (expected ~+0.35 GiB over Q4's ≤102.2 GiB); no 640K Q8
+number is claimed yet. K2 keeps the Q4 draft and 7 rows (Q8 not measured on K2).
+
 ## Measured
 
 Four DGX Sparks (GB10, driver 580.173.02, CUDA 13.0), one 200G QSFP cable each into a 200G switch, RoCE over one
 NIC function a Spark, the serve settings below (1,024 prompt rows a call, Q8 dense layers and head, Q4 DSpark draft,
-7 draft rows a round, confidence threshold 0.5, cost-aware rows), measured 2026-12-08 (K2) and 2026-12-09 (K2.5).
+7 draft rows a round, confidence threshold 0.5, cost-aware rows), measured 2026-12-08 (K2) and 2026-12-09 (K2.5); the
+K2.5 Q8-draft runs on 2026-12-10 (same settings with `ERGO_SPEC_FMT=q8`, rows 7 and 8).
 Greedy decoding; tok/s counted after the first token. In these runs the expert slices were streamed at load from a
 USB disk on a fifth machine (`FETCH_HOST`); K2's dense tensors came from Ergo-TFQ-3.00's non-MoE shards (the same
 bytes as the release's `dense/`, checked) and K2.5's `dense/` from the same USB disk through a range server. The K2.5
@@ -50,14 +72,14 @@ new tokens; API rows: `scripts/apibench.py`, 300 streamed tokens, thinking on, o
 | Perplexity vs TFQ-3.00, all / prose / code / chat | 2.015 (reference) | +7.5 / +10.7 / +4.8 / +0.9 % | **+3.8 / +6.4 / +1.6 / +0.03 %** |
 | Top-1 agreement with TFQ-3.00 | – | 0.898 | **0.923** |
 | Plain decode (no draft), 16K | ~18.1 tok/s | **20.7–21.1** tok/s | 19.0–19.6 tok/s |
-| DSpark, prose (mean of 5 requests), 16K | 23.2–23.7 tok/s | **25.7** tok/s | 24.6 tok/s (22.2–28.5) |
-| DSpark, code (mean of 3 requests), 16K | 32.5–32.8 tok/s | **35.9** tok/s | 33.5 tok/s (22.3–42.5) |
-| DSpark, summarise a 2,048-token document | 30.0–30.6 tok/s | 30.4 tok/s | 30.7 tok/s |
-| API prose / code | 22.1–22.4 / 27.8–28.3 tok/s (16K) | **24.3–24.4 / 30.3–30.5** (1M serve) | 24.2–24.7 / 28.7–28.8 (640K serve) |
+| DSpark, prose (mean of 5 requests), 16K | 23.2–23.7 tok/s | **25.7** tok/s | **25.64** (Q8, 8 rows); 25.48 (Q8, 7 rows); Q4: 24.6 (22.2–28.5) |
+| DSpark, code (mean of 3 requests), 16K | 32.5–32.8 tok/s | **35.9** tok/s | **35.13** (Q8, 8 rows); 34.80 (Q8, 7 rows); Q4: 33.5 (22.3–42.5) |
+| DSpark, summarise a 2,048-token document | 30.0–30.6 tok/s | 30.4 tok/s | 33.47 (Q8, 7 rows); Q4: 30.0–31.8 |
+| API prose / code | 22.1–22.4 / 27.8–28.3 tok/s (16K) | **24.3–24.4 / 30.3–30.5** (1M serve) | 24.2–24.7 / 28.7–28.8 (640K serve, Q4 draft) |
 | Time to first token, 2,048 / 16,383 tokens (engine, all levers) | 3.16–3.46 / 26.4–26.9 s | **3.26–3.31 / 26.5–27.4 s** | 4.40 / 37.6 s ¹ |
 | API time to first token, 2,009 / 12,929 tokens, cold | 3.52 / 19.2 s | – | 5.31 / 17.88 s |
 | API time to first token, 100K-token needle | – | **183.9 s** | 232.0 s |
-| Peak MemAvailable drop a node at 16K (limit 105 GiB) | 104.6–104.9 GiB | **72.4–72.5 GiB** | 88.6–89.5 GiB |
+| Peak MemAvailable drop a node at 16K (limit 105 GiB) | 104.6–104.9 GiB | **72.4–72.5 GiB** | Q4 draft 88.6–89.5 GiB; Q8 88.93–89.00 |
 | Max context in 105 GiB (measured) | 16K | **1M** (93.4–93.8 GiB) | 640K (101.5–102.2 GiB); 768K over (103.1–104.9 at load) |
 | Load time (slices streamed from a USB disk) | ~5 min (local NVMe) | ~25 min | ~42 min |
 
@@ -123,11 +145,17 @@ accurate, at 16K.
 Ergo K2.5 published at [nates.build/ergo-1t](https://nates.build/ergo-1t) (thanks to its author) come from a single
 workstation with **4x RTX PRO 6000 Blackwell Max-Q** GPUs running Tessera v0.6.3, with the same exlr8 k2.5 weights
 and Kindling's 1.70 GiB K4 DSpark drafter. That is not a DGX Spark result; no DGX Spark result of 38 tok/s prose or
-50 tok/s decode is known to us. Measured here on four Sparks, K2.5: DSpark prose 24.6 tok/s (mean; best request
-28.5), code 33.5 (best 42.5), plain 19.3; K2: prose 25.7, code 35.9 (best request 42.7). Our cost fit of this engine
-on the Sparks (draft 8.9 ms + verify 34.7 ms + 13.5 ms a verified row) puts 50 tok/s out of reach of the current
-DSpark draft here ([`docs/K25-FORMAT.md`](docs/K25-FORMAT.md) §4, estimate). Kindling's drafter in the k2.5 branch is
-the same network as `Amazon-FMR/Ergo-dspark` (byte-identical config and tensor set), stored as 4-bit trellis.
+50 tok/s decode is known to us. Measured here on four Sparks, K2.5: DSpark prose 25.64 tok/s, code 35.13 (Q8 draft,
+8 rows; best request 45.2), plain 19.3–19.9; K2: prose 25.7, code 35.9 (best request 42.7). Our cost fit of this
+engine on the Sparks (draft 8.9 ms + verify 34.7 ms + 13.5 ms a verified row) puts 50 tok/s out of reach of the
+current DSpark draft here ([`docs/K25-FORMAT.md`](docs/K25-FORMAT.md) §4, estimate).
+
+**Kindling's K4 drafter.** The 1.70 GiB "K4" drafter in the release (the one nates.build used) is the same network as
+`Amazon-FMR/Ergo-dspark` (byte-identical config and tensor set), stored as ~4.5-bit exlr8 trellis. This engine does
+not load that file; it packs the same draft as Q4, Q8 or bf16 (`ERGO_SPEC_FMT`). Q8 is at least as close to bf16 as
+the K4 trellis, so the Q8 numbers above bound what the K4 drafter can do here: acceptance rises with Q8 (2k summary
+3.26–3.43 → 3.74 tokens a round) with the same ~10 ms draft time, and every DSpark hash equals its plain hash on all
+four ranks. bf16 was not run: offline it is within 1–3 % of Q4's acceptance and costs +1.2 GiB a rank.
 
 ## What you need
 
@@ -219,8 +247,8 @@ and K2.5:
 - Long context (`ERGO_ATTN_LONG=1024`): decode and verify attention of the global layers in key ranges of 1,024
   once a row has more than 16 × 1,024 keys (one block a key/value head and range for its 8 query heads), merged over
   the row's own ranges only; below that the same bits as the 16-way split kernel.
-- DSpark (`ERGO_SPEC=<draft dir>`, `ERGO_SPEC_FMT=q4`, `ERGO_SPEC_ROWS=7`, `ERGO_SPEC_CONF=0.5`,
-  `ERGO_SPEC_ADAPT=1`): the draft is split over the ranks like the target; verify rows chosen by expected accepted
+- DSpark (`ERGO_SPEC=<draft dir>`; K2: `ERGO_SPEC_FMT=q4 ERGO_SPEC_ROWS=7`; K2.5: `ERGO_SPEC_FMT=q8
+  ERGO_SPEC_ROWS=8`; both `ERGO_SPEC_CONF=0.5 ERGO_SPEC_ADAPT=1`): the draft is split over the ranks like the target; verify rows chosen by expected accepted
   tokens over a measured cost table. Only greedy requests (temperature 0) are drafted.
 - `ERGO_CONTEXT`: the prompt plus the reply; default 1,048,576 for K2 and 655,360 for K2.5 (`cluster.env`; the 16K
   engine numbers were measured with `ERGO_CONTEXT=16384`).
@@ -276,6 +304,9 @@ and K2.5:
 
 ## Changelog
 
+- **v1.0.2** (2026-12-10): K2.5 defaults to the fastest measured draft settings (Q8 draft, 8 rows, adaptive on,
+  conf 0.5): DSpark prose 24.61 → 25.64, code 33.52 → 35.13 tok/s at 16K, exact, +0.35 GiB a rank; Q8 results and
+  the Kindling K4 drafter note; `ERGO_SPEC_*` overridable from the environment or `cluster.env`. Same patches.
 - **v1.0.1** (2026-12-10): final K2.5 results: 768K does not fit, 640K measured (memory, API speed and TTFT, 100K
   needle), the K2.5 preset is now 655,360; the full TFQ-3.00 / K2 / K2.5 table; corrected the community-number note
   (those figures are from a 4x RTX PRO 6000 workstation, [nates.build/ergo-1t](https://nates.build/ergo-1t)).

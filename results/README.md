@@ -28,6 +28,7 @@ paths are generalised. Nothing else is changed.
 | `quality_tfq3_vs_k25.txt` | teacher-forced quality: **A = Ergo-TFQ-3.00, B = exlr8 K2.5** |
 | `RESULTS-k25.md` | the K2.5 report: 16K run, quality, the 768K load over the limit, the 640K serve, the three-way table |
 | `s768.mkpeaks` | the 768K load: the guard's peak drop a node when it stopped the ranks |
+| `RESULTS-k25-draft.md`, `k25dq8.sum`, `k25dq8.env`, `k25dq8.peak`, `k25dq8.mkpeaks` | the Q8 vs Q4 draft A/B at 16K (28 runs: Q8 rows 7 adaptive, rows 7 adaptive off, rows 8 adaptive; then plain) |
 | `s640.mkpeaks`, `s640.apibench.txt`, `s640.n100k.txt`, `s640.n450k.txt` | the 640K serve: memory, API speed and TTFT, the 100K needle (3/3), the 450K needle request that ended when a node hung (traceback is the client's) |
 
 The quality sets (all three files): 4 WikiText-2 test passages, 2 Python standard-library files, 2 UltraChat
