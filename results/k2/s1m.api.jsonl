@@ -1,0 +1,17 @@
+{"ttft_s": 183.9, "decode_tok_s": 21.41, "completion_tokens": 256, "temperature": 0.0, "top_k": 0, "usage": {"prompt_tokens": 99603, "completion_tokens": 256, "total_tokens": 99859, "timings": {"prompt_tokens": 99603, "held_tokens": 43, "new_tokens": 256, "prompt_ms": 183774, "decode_ms": 11911, "logits_hash": "cac656216f5df939"}, "prompt_tokens_details": {"cached_tokens": 43}}, "needle": "3/3", "answer_head": "I'll respond to the user. I should parse the request carefully. The user provided a huge collection of Python source files. Hidden three sentences begin with 'Important fact to remember'. I saw the bl"}
+Traceback (most recent call last):
+  File "scripts/apineedle.py", line 27, in <module>
+    print(json.dumps({"ttft_s": round(first - t0, 2), "decode_tok_s": round((n - 1) / (t1 - first), 2) if n > 1 else 0, "completion_tokens": n,
+                                      ~~~~~~^~~~
+TypeError: unsupported operand type(s) for -: 'NoneType' and 'float'
+Traceback (most recent call last):
+  File "scripts/apineedle.py", line 27, in <module>
+    print(json.dumps({"ttft_s": round(first - t0, 2), "decode_tok_s": round((n - 1) / (t1 - first), 2) if n > 1 else 0, "completion_tokens": n,
+                                      ~~~~~~^~~~
+TypeError: unsupported operand type(s) for -: 'NoneType' and 'float'
+Traceback (most recent call last):
+  File "scripts/apineedle.py", line 27, in <module>
+    print(json.dumps({"ttft_s": round(first - t0, 2), "decode_tok_s": round((n - 1) / (t1 - first), 2) if n > 1 else 0, "completion_tokens": n,
+                                      ~~~~~~^~~~
+TypeError: unsupported operand type(s) for -: 'NoneType' and 'float'
+API-DONE

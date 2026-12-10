@@ -1,0 +1,1986 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: drowzeys <264866615+drowzeys@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:00:00 +0000
+Subject: [PATCH 4/4] ergo cuda: exlr8 K2.5 (Kindling AI "exlr8-2p5",
+ pmul1x-f16, 2/2.5/3/4-bit per projection)
+
+Kindling AI's k2.5 branch of amazon-ergo-exlr8-k2-k3-k4 ("the optimized quant"): a 20-bit state
+gives a pair of values, weight (S - 510) * 1774/2^18, exact in fp32 (no E4M3 rounding), following
+Tessera's trellis_elem.h scalar_elem (MIT). Routed up and down take their own per-layer width from the
+manifest (up 2/2.5/3, down 2/2.5/3/4; both average 2.5); the shared expert is K4 from the release's own
+.k4 file. The release's dense side (and router) is post-quantisation tuned, so K2.5 loads its own
+dense/ folder.
+
+- exlr8.zig: Book (mul1 | pmul1x), Widths in half bits, pairState / pmul1xSums / decodeTileBook, v4
+  index tables per width tag, slice header v2 (codebook 3, separate up/down/shared widths),
+  manifestWidths for fractional widths, ERGO_X8_FETCH_DIR %W/%R placeholders
+- ergo_exlr8.cuh: Codec<K2, PAIR> (mul1 or pmul1x) under the TFQ5 schedule; kernels
+  tf_ergo_x8p_{rows,g,tiles,mma,mma_ldsm}_h{4,5,6,8}; LUT-free pmul1x decode (dp4a over byte_perm);
+  tf_ergo_x8p_tile_check
+- cuda.zig: kernels picked per projection (codebook, width)
+- files.zig: optional remote reads of dense/ files through a range server (ERGO_DENSE_REMOTE)
+- ref.zig / x8 tools: CPU reference from a one-rank slice; x8slice takes the manifest name
+  (`tf-ergo-cuda x8slice SRC SRC OUT 4 1 63 exlr8-2p5`)
+
+Checks: the tile decode equals Tessera's own scalar_elem on 896 tiles (fp32 bit-equal); device decode
+equals host decode; expert kernels against an fp64 reference; 2- and 4-rank splits pass; four-rank
+runs give one token sequence on every rank with all levers on.
+
+Squashed from the ergo-exlr8-k25 branch at af7fb44b (code only; run logs and lab scripts left out).
+
+Credits: Kindling AI (exlr8 format, K2.5 quant, Tessera, MIT), Campfire contributors, exllamav3
+(turboderp, MIT) codebook/tile lineage, TensorFold (Ash Hart).
+---
+ THIRD_PARTY_NOTICES.md           |   5 +
+ zig/kernels/cuda/ergo_exlr8.cuh  | 219 +++++++++++++-----
+ zig/src/families/ergo/cuda.zig   |  85 ++++---
+ zig/src/families/ergo/exlr8.zig  | 385 +++++++++++++++++++++++--------
+ zig/src/families/ergo/files.zig  | 133 +++++++++--
+ zig/src/families/ergo/ref.zig    |  19 +-
+ zig/tests/cuda/ergo_x8_tools.zig | 172 ++++++++++----
+ 7 files changed, 774 insertions(+), 244 deletions(-)
+
+diff --git a/THIRD_PARTY_NOTICES.md b/THIRD_PARTY_NOTICES.md
+index e18184cda..ff9c2b138 100644
+--- a/THIRD_PARTY_NOTICES.md
++++ b/THIRD_PARTY_NOTICES.md
+@@ -246,6 +246,11 @@ are Kindling AI's (CC BY 4.0), the codebook, bit order, tile placement and rotat
+ 2025 Turboderp), as Kindling AI's exllamav3-derived reference loader (kindlingai/exlr8, MIT) applies them. The side
+ vectors' assembly follows [Tessera](https://github.com/kindlingai/tessera) (MIT License, Copyright (c) 2026 Matt Mastracci),
+ `frontend/checkpoint/src/exlr8/experts.rs`. The code is TensorFold's own; no Tessera or exlr8 source is included.
++The k2.5 branch of that release ("exlr8-2p5", Kindling AI's optimized quant: `pmul1x-f16` codebook, 2/2.5/3/4-bit
++routed widths per projection) is read the same way; the `pmul1x-f16` pair-state decode (multipliers 0x13755EC1 and
++0xF8D9B559, byte sums, (S - 510) * fp16(0x1EEE)) follows Tessera's `engine/rules/device/include/tessera/trellis_elem.h`
++(`scalar_elem`) and `trellis.h` (`pmul1x_sums`, `map_word_pair`). `tools/ergo-exlr8/k25_tess_check.sh` compiles
++Tessera's own `scalar_elem` from a local Tessera checkout at check time to compare against; it is not copied here.
+ 
+ In the Python engine, frozen at 0.6.6, Flash Next's optional int8 and int4 KV caches
+ (`families/qwen4_exp/cuda/kvcache.py`, by @vcruz305 in [#47](https://github.com/ashhart/TensorFold/pull/47)) follow
+diff --git a/zig/kernels/cuda/ergo_exlr8.cuh b/zig/kernels/cuda/ergo_exlr8.cuh
+index 9d69c78cf..4cf574868 100644
+--- a/zig/kernels/cuda/ergo_exlr8.cuh
++++ b/zig/kernels/cuda/ergo_exlr8.cuh
+@@ -1,5 +1,5 @@
+-// ---- Routed experts, exlr8 (Kindling AI's trellis release: the mul1 codebook, every value rounded to E4M3), for the
+-// split-expert ranks. Included at the end of ergo.cu: the TFQ5 kernels' schedule (their layout, rotations, split-K
++// ---- Routed experts, exlr8 (Kindling AI's trellis releases: the main branch's mul1 codebook, every value rounded to
++// E4M3, and the k2.5 branch's pmul1x-f16 at 2, 2.5, 3, 4 bits; see Codec below), for the split-expert ranks. Included at the end of ergo.cu: the TFQ5 kernels' schedule (their layout, rotations, split-K
+ // partials and tiles), with the exlr8 decode in place of TFQ5's table walk.
+ //
+ // A tile is 16 x 16 values of K bits, 8 K little-endian u32 words, read as a circular stream MSB first; lane l
+@@ -34,6 +34,77 @@ __device__ __forceinline__ void states8(uint32_t w0, uint32_t w1, uint32_t w2, u
+     for (uint32_t j = 0u; j < 8u; ++j) s[j] = static_cast<uint32_t>(bits >> (48u - j * K)) & 0xFFFFu;
+ }
+ 
++// A routed projection's codebook at half-bit width K2 (tile = 4 K2 words, ring 128 K2 bits): mul1 (main branch, K =
++// K2 / 2, one 16-bit state a value, the host's E4M3 table by byte sum) or pmul1x-f16 (k2.5 branch, exlr8-2p5: one
++// 20-bit state a PAIR of values, the bits ending at K2 (q + 1) for pair q; x1 = state * 0x13755EC1, x2 = state *
++// 0xF8D9B559, S_even = x1.b0 + x1.b1 + x2.b2 + x2.b3, S_odd = x1.b2 + x1.b3 + x2.b0 + x2.b1; weight (S - 510) *
++// fp16(0x1EEE), exact: Tessera trellis_elem.h scalar_elem / trellis.h pmul1x_sums, kindlingai/tessera, MIT). Lane l
++// decodes values 8 l .. 8 l + 7 (pairs 4 l .. 4 l + 3), at the same tile places in both codebooks. pmul1x weights
++// are kept as the integers S - 510 (exact in fp16 and fp32) and the codebook's scale 1774 / 2^18 goes into the
++// block's fp16 scale (an fp16 times 1774 is exact in fp32).
++constexpr float kPmul1xScale = 1774.0f / 262144.0f;
++
++__device__ __forceinline__ void pmul1x_sums(uint32_t st, uint32_t& se, uint32_t& so) {
++    const uint32_t x1 = st * 0x13755EC1u, x2 = st * 0xF8D9B559u;
++    se = __dp4a(__byte_perm(x1, x2, 0x7610u), 0x01010101u, 0u);
++    so = __dp4a(__byte_perm(x1, x2, 0x5432u), 0x01010101u, 0u);
++}
++
++template <uint32_t K2, bool PAIR> struct Codec {
++    static constexpr bool pair = PAIR;
++    static constexpr uint32_t tw = 4u * K2;     // u32 words a tile
++    static constexpr uint32_t bw = 64u * tw;    // words a 128 x 128 block
++    static constexpr uint32_t ring = 128u * K2; // bits a tile
++    static_assert(PAIR || K2 % 2u == 0u, "mul1 widths are whole bits");
++    // the stream bit where lane l's first state starts
++    __device__ static __forceinline__ uint32_t start_bit(uint32_t lane) {
++        if constexpr (PAIR) return (K2 * (4u * lane + 1u) + ring - 20u) % ring;
++        else return ((8u * lane + 1u) * (K2 / 2u) + ring - 16u) % ring;
++    }
++    __device__ static __forceinline__ uint64_t window(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t off) {
++        const uint64_t hi = (static_cast<uint64_t>(w0) << 32) | w1;
++        return off ? ((hi << off) | ((static_cast<uint64_t>(w2) << off) >> 32)) : hi;
++    }
++    // lane's eight weights as floats (mul1: the E4M3 table; pmul1x: S - 510)
++    __device__ static __forceinline__ void dec(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t off, const float* __restrict__ lut, float (&q)[8]) {
++        const uint64_t bits = window(w0, w1, w2, off);
++        if constexpr (PAIR) {
++            #pragma unroll
++            for (uint32_t i = 0u; i < 4u; ++i) {
++                uint32_t se, so;
++                pmul1x_sums(static_cast<uint32_t>(bits >> (44u - i * K2)) & 0xFFFFFu, se, so);
++                q[2u * i] = static_cast<float>(static_cast<int32_t>(se) - 510);
++                q[2u * i + 1u] = static_cast<float>(static_cast<int32_t>(so) - 510);
++            }
++        } else {
++            #pragma unroll
++            for (uint32_t j = 0u; j < 8u; ++j) q[j] = lut[sum_index(static_cast<uint32_t>(bits >> (48u - j * (K2 / 2u))) & 0xFFFFu)];
++        }
++    }
++    // the same weights as fp16 bits (exact in both codebooks)
++    __device__ static __forceinline__ void dec16(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t off, const uint16_t* __restrict__ s_lut, uint16_t (&w)[8]) {
++        const uint64_t bits = window(w0, w1, w2, off);
++        if constexpr (PAIR) {
++            #pragma unroll
++            for (uint32_t i = 0u; i < 4u; ++i) {
++                uint32_t se, so;
++                pmul1x_sums(static_cast<uint32_t>(bits >> (44u - i * K2)) & 0xFFFFFu, se, so);
++                w[2u * i] = __half_as_ushort(__int2half_rn(static_cast<int32_t>(se) - 510));
++                w[2u * i + 1u] = __half_as_ushort(__int2half_rn(static_cast<int32_t>(so) - 510));
++            }
++        } else {
++            #pragma unroll
++            for (uint32_t j = 0u; j < 8u; ++j) w[j] = s_lut[sum_index(static_cast<uint32_t>(bits >> (48u - j * (K2 / 2u))) & 0xFFFFu)];
++        }
++    }
++    // a block's fp16 scale with the codebook's own factor
++    __device__ static __forceinline__ float fscale(const uint16_t* p) {
++        const float f = __half2float(*reinterpret_cast<const __half*>(p));
++        if constexpr (PAIR) return f * kPmul1xScale;
++        else return f;
++    }
++};
++
+ struct RowsSmem {
+     alignas(16) float lut[1024];
+     alignas(16) float yrot[128];
+@@ -45,14 +116,14 @@ __device__ __forceinline__ void load_lut(float* lut, const uint16_t* __restrict_
+ 
+ // One 128-row block of one pick against column blocks [bc0, bc1): a warp a 16-row strip (tfq5_rows' sums), the next
+ // column block's words and x loaded while this one decodes.
+-template <uint32_t K>
++template <class C>
+ __device__ __forceinline__ void rows(
+     const float* __restrict__ lut, const uint32_t* __restrict__ blk_words, const uint16_t* __restrict__ sc_row,
+     const float* __restrict__ xr, uint32_t bc0, uint32_t bc1, float& acc_lo, float& acc_hi
+ ) {
+-    constexpr uint32_t tw = Geo<K>::tw, bw = Geo<K>::bw;
++    constexpr uint32_t tw = C::tw, bw = C::bw;
+     const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, t = lane & 3u;
+-    const uint32_t sb = start_bit<K>(lane), i0 = sb >> 5, i1 = (i0 + 1u) % tw, i2 = (i0 + 2u) % tw, off = sb & 31u;
++    const uint32_t sb = C::start_bit(lane), i0 = sb >> 5, i1 = (i0 + 1u) % tw, i2 = (i0 + 2u) % tw, off = sb & 31u;
+     uint32_t c0[8], c1[8], c2[8];
+     float2 cx01[8], cx89[8];
+     auto fetch = [&](uint32_t bc, uint32_t (&w0)[8], uint32_t (&w1)[8], uint32_t (&w2)[8], float2 (&x01)[8], float2 (&x89)[8]) {
+@@ -73,15 +144,12 @@ __device__ __forceinline__ void rows(
+         uint32_t n0[8], n1[8], n2[8];
+         float2 nx01[8], nx89[8];
+         if (bc + 1u < bc1) fetch(bc + 1u, n0, n1, n2, nx01, nx89);
+-        const float fsc = __half2float(*reinterpret_cast<const __half*>(sc_row + bc));
++        const float fsc = C::fscale(sc_row + bc);
+         float blo = 0.0f, bhi = 0.0f;
+         #pragma unroll
+         for (uint32_t tc8 = 0u; tc8 < 8u; ++tc8) {
+-            uint32_t s[8];
+-            states8<K>(c0[tc8], c1[tc8], c2[tc8], off, s);
+             float q[8];
+-            #pragma unroll
+-            for (uint32_t j = 0u; j < 8u; ++j) q[j] = lut[sum_index(s[j])];
++            C::dec(c0[tc8], c1[tc8], c2[tc8], off, lut, q);
+             blo = fmaf(q[0], cx01[tc8].x, fmaf(q[1], cx01[tc8].y, fmaf(q[2], cx89[tc8].x, fmaf(q[3], cx89[tc8].y, blo))));
+             bhi = fmaf(q[4], cx01[tc8].x, fmaf(q[5], cx01[tc8].y, fmaf(q[6], cx89[tc8].x, fmaf(q[7], cx89[tc8].y, bhi))));
+         }
+@@ -117,7 +185,7 @@ __device__ __forceinline__ void store128(float4 vy, uint32_t lane, const uint16_
+ 
+ // tf_ergo_tfq5_r6 with the exlr8 decode: y = sv * H(sum over column blocks of scale * Q * x_rot) for each owned pick.
+ // split = 1: grid (N/128, slots), 256; split > 1: partials [slot, N/128, split, 128] for tf_ergo_tfq5_finish.
+-template <uint32_t K>
++template <class C>
+ __device__ __forceinline__ void rows_kernel(
+     const uint32_t* __restrict__ W, const uint16_t* __restrict__ scales, const uint16_t* __restrict__ su_sv,
+     const uint16_t* __restrict__ lut_f16, const ErgoTfq6Desc* __restrict__ descs, const uint32_t* __restrict__ ids,
+@@ -128,17 +196,17 @@ __device__ __forceinline__ void rows_kernel(
+     const uint32_t slot = blockIdx.y;
+     const int32_t e = ergo::owned(ids, slot, first, count);
+     if (e < 0) return;
+-    load_lut(sm.lut, lut_f16);
++    if constexpr (!C::pair) load_lut(sm.lut, lut_f16);
+     __syncthreads();
+     const ErgoTfq6Desc d = descs[e];
+     const uint32_t br = blockIdx.x / split, sp = blockIdx.x % split;
+     const uint32_t nbc = Kx >> 7, nbr = N >> 7;
+     const uint32_t per = (nbc + split - 1u) / split;
+     const uint32_t bc0 = min(sp * per, nbc), bc1 = min(bc0 + per, nbc);
+-    const uint32_t* blk_words = W + d.word_off + static_cast<uint64_t>(br) * nbc * Geo<K>::bw;
++    const uint32_t* blk_words = W + d.word_off + static_cast<uint64_t>(br) * nbc * C::bw;
+     const uint16_t* sc_row = scales + d.sc_off + static_cast<uint64_t>(br) * nbc;
+     float lo = 0.0f, hi = 0.0f;
+-    rows<K>(sm.lut, blk_words, sc_row, x_rot + static_cast<uint64_t>(slot) * Kx, bc0, bc1, lo, hi);
++    rows<C>(sm.lut, blk_words, sc_row, x_rot + static_cast<uint64_t>(slot) * Kx, bc0, bc1, lo, hi);
+     const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, g = lane >> 2;
+     if (split > 1u) {
+         if ((lane & 3u) == 0u) {
+@@ -161,14 +229,14 @@ __device__ __forceinline__ void rows_kernel(
+ 
+ // tf_ergo_tfq5_g with the exlr8 decode: verification rows' split-K partials, an expert's block decoded once for every
+ // slot that picked it (each slot's sums in rows()' order: the same partials). Grid (N/128 * split, slots), 256.
+-template <uint32_t K>
++template <class C>
+ __device__ __forceinline__ void group_kernel(
+     const uint32_t* __restrict__ W, const uint16_t* __restrict__ scales, const uint16_t* __restrict__ su_sv,
+     const uint16_t* __restrict__ lut_f16, const ErgoTfq6Desc* __restrict__ descs, const uint32_t* __restrict__ ids,
+     const float* __restrict__ x_rot, void* __restrict__ y, float* __restrict__ partials,
+     uint32_t N, uint32_t Kx, uint32_t first, uint32_t count, uint32_t split, uint32_t mode
+ ) {
+-    constexpr uint32_t MAXG = 8u, tw = Geo<K>::tw, bw = Geo<K>::bw;
++    constexpr uint32_t MAXG = 8u, tw = C::tw, bw = C::bw;
+     __shared__ RowsSmem sm;
+     const uint32_t slots = gridDim.y, slot = blockIdx.y;
+     const int32_t e = ergo::owned(ids, slot, first, count);
+@@ -178,7 +246,7 @@ __device__ __forceinline__ void group_kernel(
+     uint32_t grp[MAXG];
+     uint32_t n = 0u;
+     for (uint32_t s = slot; s < slots && n < MAXG; ++s) if (ids[s] == me) grp[n++] = s;
+-    load_lut(sm.lut, lut_f16);
++    if constexpr (!C::pair) load_lut(sm.lut, lut_f16);
+     __syncthreads();
+     const ErgoTfq6Desc d = descs[e];
+     const uint32_t br = blockIdx.x / split, sp = blockIdx.x % split;
+@@ -190,7 +258,7 @@ __device__ __forceinline__ void group_kernel(
+     const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, t = lane & 3u, g = lane >> 2;
+     if (n == 1u) {
+         float lo = 0.0f, hi = 0.0f;
+-        rows<K>(sm.lut, blk_words, sc_row, x_rot + static_cast<uint64_t>(slot) * Kx, bc0, bc1, lo, hi);
++        rows<C>(sm.lut, blk_words, sc_row, x_rot + static_cast<uint64_t>(slot) * Kx, bc0, bc1, lo, hi);
+         if ((lane & 3u) == 0u) {
+             float* p = partials + ((static_cast<uint64_t>(slot) * nbr + br) * split + sp) * 128u;
+             p[warp * 16u + g] = lo;
+@@ -198,21 +266,18 @@ __device__ __forceinline__ void group_kernel(
+         }
+         return;
+     }
+-    const uint32_t sb = start_bit<K>(lane), i0 = sb >> 5, i1 = (i0 + 1u) % tw, i2 = (i0 + 2u) % tw, off = sb & 31u;
++    const uint32_t sb = C::start_bit(lane), i0 = sb >> 5, i1 = (i0 + 1u) % tw, i2 = (i0 + 2u) % tw, off = sb & 31u;
+     float acc_lo[MAXG], acc_hi[MAXG];
+     #pragma unroll
+     for (uint32_t j = 0u; j < MAXG; ++j) { acc_lo[j] = 0.0f; acc_hi[j] = 0.0f; }
+     for (uint32_t bc = bc0; bc < bc1; ++bc) {
+-        const float fsc = __half2float(*reinterpret_cast<const __half*>(sc_row + bc));
++        const float fsc = C::fscale(sc_row + bc);
+         const uint32_t* bwp = blk_words + static_cast<uint64_t>(bc) * bw + warp * tw;
+         float q[8][8];
+         #pragma unroll
+         for (uint32_t tc8 = 0u; tc8 < 8u; ++tc8) {
+             const uint32_t* tp = bwp + tc8 * (8u * tw);
+-            uint32_t s[8];
+-            states8<K>(__ldg(tp + i0), __ldg(tp + i1), __ldg(tp + i2), off, s);
+-            #pragma unroll
+-            for (uint32_t j = 0u; j < 8u; ++j) q[tc8][j] = sm.lut[sum_index(s[j])];
++            C::dec(__ldg(tp + i0), __ldg(tp + i1), __ldg(tp + i2), off, sm.lut, q[tc8]);
+         }
+         #pragma unroll
+         for (uint32_t j = 0u; j < MAXG; ++j) {
+@@ -254,22 +319,22 @@ struct TileSmem {
+ 
+ // tf_ergo_tfq5_tiles with the exlr8 decode: prompt rows, a tile's block decoded once for up to eight picks.
+ // Grid (N/128, tiles), 256.
+-template <uint32_t K>
++template <class C>
+ __device__ __forceinline__ void tiles_kernel(
+     const uint32_t* __restrict__ W, const uint16_t* __restrict__ scales, const uint16_t* __restrict__ su_sv,
+     const uint16_t* __restrict__ lut_f16, const ErgoTfq6Desc* __restrict__ descs, const ErgoTfq6Tile* __restrict__ tiles,
+     const float* __restrict__ x_rot, void* __restrict__ y, uint32_t N, uint32_t Kx, uint32_t mode
+ ) {
+-    constexpr uint32_t tw = Geo<K>::tw, bw = Geo<K>::bw;
++    constexpr uint32_t tw = C::tw, bw = C::bw;
+     __shared__ TileSmem sm;
+     const ErgoTfq6Tile tile = tiles[blockIdx.y];
+     const ErgoTfq6Desc d = descs[tile.expert];
+     const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, g = lane >> 2, t = lane & 3u;
+     const uint32_t br = blockIdx.x, nbc = Kx >> 7;
+-    load_lut(sm.lut, lut_f16);
++    if constexpr (!C::pair) load_lut(sm.lut, lut_f16);
+     const uint32_t* blk_words = W + d.word_off + static_cast<uint64_t>(br) * nbc * bw;
+     const uint16_t* sc_row = scales + d.sc_off + static_cast<uint64_t>(br) * nbc;
+-    const uint32_t sb = start_bit<K>(lane), i0 = sb >> 5, i1 = (i0 + 1u) % tw, i2 = (i0 + 2u) % tw, off = sb & 31u;
++    const uint32_t sb = C::start_bit(lane), i0 = sb >> 5, i1 = (i0 + 1u) % tw, i2 = (i0 + 2u) % tw, off = sb & 31u;
+     float lo[8], hi[8];
+     #pragma unroll
+     for (uint32_t m = 0u; m < 8u; ++m) { lo[m] = 0.0f; hi[m] = 0.0f; }
+@@ -286,11 +351,8 @@ __device__ __forceinline__ void tiles_kernel(
+         #pragma unroll
+         for (uint32_t tc8 = 0u; tc8 < 8u; ++tc8) {
+             const uint32_t* tp = bwp + tc8 * (8u * tw);
+-            uint32_t s[8];
+-            states8<K>(__ldg(tp + i0), __ldg(tp + i1), __ldg(tp + i2), off, s);
+             float q[8];
+-            #pragma unroll
+-            for (uint32_t j = 0u; j < 8u; ++j) q[j] = sm.lut[sum_index(s[j])];
++            C::dec(__ldg(tp + i0), __ldg(tp + i1), __ldg(tp + i2), off, sm.lut, q);
+             #pragma unroll
+             for (uint32_t m = 0u; m < 8u; ++m) {
+                 if (m >= tile.n) continue;
+@@ -300,7 +362,7 @@ __device__ __forceinline__ void tiles_kernel(
+                 bhi[m] = fmaf(q[4], x0, fmaf(q[5], x1, fmaf(q[6], x8, fmaf(q[7], x9, bhi[m]))));
+             }
+         }
+-        const float fsc = __half2float(*reinterpret_cast<const __half*>(sc_row + bc));
++        const float fsc = C::fscale(sc_row + bc);
+         #pragma unroll
+         for (uint32_t m = 0u; m < 8u; ++m) {
+             if (m >= tile.n) continue;
+@@ -337,23 +399,20 @@ struct MmaSmem {
+ };
+ 
+ // a tile's eight fp16 weights for this lane from the tile's words held one a lane (lane l: word l, l < 8 K)
+-template <uint32_t K>
++template <class C>
+ __device__ __forceinline__ void decode_shfl(uint32_t wr, uint32_t lane, const uint16_t* __restrict__ s_lut, uint16_t (&w)[8]) {
+-    constexpr uint32_t tw = Geo<K>::tw;
+-    const uint32_t sb = start_bit<K>(lane), i0 = sb >> 5, off = sb & 31u;
++    constexpr uint32_t tw = C::tw;
++    const uint32_t sb = C::start_bit(lane), i0 = sb >> 5, off = sb & 31u;
+     const uint32_t t0 = __shfl_sync(0xFFFFFFFFu, wr, i0);
+     const uint32_t t1 = __shfl_sync(0xFFFFFFFFu, wr, (i0 + 1u) % tw);
+     const uint32_t t2 = __shfl_sync(0xFFFFFFFFu, wr, (i0 + 2u) % tw);
+-    uint32_t s[8];
+-    states8<K>(t0, t1, t2, off, s);
+-    #pragma unroll
+-    for (uint32_t j = 0u; j < 8u; ++j) w[j] = s_lut[sum_index(s[j])];
++    C::dec16(t0, t1, t2, off, s_lut, w);
+ }
+ 
+ // tf_ergo_tfq5_mma (the prefetching form) with the exlr8 decode: prompt rows on tensor cores, a block one 128-row
+ // block of one expert for up to 64 picks of it; x fp16 scaled by a power of two a pick (x16_pack, xrot_pack,
+ // gather_pack); E4M3 weights are exact in fp16, products exact, sums fp32. Grid (N / 128, tiles), 256.
+-template <uint32_t K, bool LDSM>
++template <class C, bool LDSM>
+ __device__ __forceinline__ void mma_kernel(
+     const uint32_t* __restrict__ W, const uint16_t* __restrict__ scales, const uint16_t* __restrict__ su_sv,
+     const uint16_t* __restrict__ lut_f16, const ErgoTfq6Desc* __restrict__ descs, const uint4* __restrict__ tiles,
+@@ -361,7 +420,7 @@ __device__ __forceinline__ void mma_kernel(
+     uint32_t N, uint32_t Kx, uint32_t mode
+ ) {
+     __shared__ MmaSmem sm;
+-    constexpr uint32_t tw = Geo<K>::tw, bw = Geo<K>::bw;
++    constexpr uint32_t tw = C::tw, bw = C::bw;
+     const uint4 tl = tiles[blockIdx.y];
+     const uint32_t j0 = tl.y, n = tl.z;
+     const ErgoTfq6Desc d = descs[tl.x];
+@@ -369,7 +428,7 @@ __device__ __forceinline__ void mma_kernel(
+     const uint32_t g = lane >> 2, t2 = (lane & 3u) << 1;
+     const uint32_t br = blockIdx.x, nbc = Kx >> 7;
+     const uint32_t nms = (n + 15u) >> 4;
+-    for (uint32_t i = tid; i < 1024u; i += 256u) sm.lut[i] = lut_f16[i];
++    if constexpr (!C::pair) for (uint32_t i = tid; i < 1024u; i += 256u) sm.lut[i] = lut_f16[i];
+     auto stage = [&](uint32_t bc, uint32_t s) {
+         #pragma unroll
+         for (uint32_t i = 0u; i < 4u; ++i) {
+@@ -408,7 +467,7 @@ __device__ __forceinline__ void mma_kernel(
+         }
+         ergo::cp_async_wait1();
+         __syncthreads();
+-        const float fsc = __half2float(*reinterpret_cast<const __half*>(sc_row + bc));
++        const float fsc = C::fscale(sc_row + bc);
+         float blk[4][8];
+         #pragma unroll
+         for (uint32_t ms = 0u; ms < 4u; ++ms) {
+@@ -418,7 +477,7 @@ __device__ __forceinline__ void mma_kernel(
+         #pragma unroll
+         for (uint32_t tc8 = 0u; tc8 < 8u; ++tc8) {
+             uint16_t w[8];
+-            decode_shfl<K>(wc[tc8], lane, sm.lut, w);
++            decode_shfl<C>(wc[tc8], lane, sm.lut, w);
+             uint32_t b_lo[2] = { static_cast<uint32_t>(w[0]) | (static_cast<uint32_t>(w[1]) << 16), static_cast<uint32_t>(w[2]) | (static_cast<uint32_t>(w[3]) << 16) };
+             uint32_t b_hi[2] = { static_cast<uint32_t>(w[4]) | (static_cast<uint32_t>(w[5]) << 16), static_cast<uint32_t>(w[6]) | (static_cast<uint32_t>(w[7]) << 16) };
+             #pragma unroll
+@@ -476,50 +535,64 @@ __device__ __forceinline__ void mma_kernel(
+ } // namespace x8
+ } // namespace ergo
+ 
+-#define TF_ERGO_X8(K)                                                                                                  \
+-extern "C" __global__ __launch_bounds__(256) void tf_ergo_x8_rows_k##K(                                                \
++#define TF_ERGO_X8_DEF(P, SFX, CODEC)                                                                                                  \
++extern "C" __global__ __launch_bounds__(256) void P##_rows_##SFX(                                                \
+     const uint32_t* __restrict__ W, const uint16_t* __restrict__ scales, const uint16_t* __restrict__ su_sv,           \
+     const uint16_t* __restrict__ lut_f16, const ErgoTfq6Desc* __restrict__ descs, const uint32_t* __restrict__ ids,    \
+     const float* __restrict__ x_rot, void* __restrict__ y, float* __restrict__ partials,                               \
+     uint32_t N, uint32_t Kx, uint32_t first, uint32_t count, uint32_t split, uint32_t mode) {                          \
+     ERGO_PDL_WAIT();                                                                                                   \
+-    ergo::x8::rows_kernel<K>(W, scales, su_sv, lut_f16, descs, ids, x_rot, y, partials, N, Kx, first, count, split, mode); \
++    ergo::x8::rows_kernel<CODEC>(W, scales, su_sv, lut_f16, descs, ids, x_rot, y, partials, N, Kx, first, count, split, mode); \
+ }                                                                                                                      \
+-extern "C" __global__ __launch_bounds__(256) void tf_ergo_x8_g_k##K(                                                   \
++extern "C" __global__ __launch_bounds__(256) void P##_g_##SFX(                                                   \
+     const uint32_t* __restrict__ W, const uint16_t* __restrict__ scales, const uint16_t* __restrict__ su_sv,           \
+     const uint16_t* __restrict__ lut_f16, const ErgoTfq6Desc* __restrict__ descs, const uint32_t* __restrict__ ids,    \
+     const float* __restrict__ x_rot, void* __restrict__ y, float* __restrict__ partials,                               \
+     uint32_t N, uint32_t Kx, uint32_t first, uint32_t count, uint32_t split, uint32_t mode) {                          \
+     ERGO_PDL_WAIT();                                                                                                   \
+-    ergo::x8::group_kernel<K>(W, scales, su_sv, lut_f16, descs, ids, x_rot, y, partials, N, Kx, first, count, split, mode); \
++    ergo::x8::group_kernel<CODEC>(W, scales, su_sv, lut_f16, descs, ids, x_rot, y, partials, N, Kx, first, count, split, mode); \
+ }                                                                                                                      \
+-extern "C" __global__ __launch_bounds__(256) void tf_ergo_x8_tiles_k##K(                                               \
++extern "C" __global__ __launch_bounds__(256) void P##_tiles_##SFX(                                               \
+     const uint32_t* __restrict__ W, const uint16_t* __restrict__ scales, const uint16_t* __restrict__ su_sv,           \
+     const uint16_t* __restrict__ lut_f16, const ErgoTfq6Desc* __restrict__ descs, const ErgoTfq6Tile* __restrict__ tiles, \
+     const float* __restrict__ x_rot, void* __restrict__ y, uint32_t N, uint32_t Kx, uint32_t mode) {                   \
+     ERGO_PDL_WAIT();                                                                                                   \
+-    ergo::x8::tiles_kernel<K>(W, scales, su_sv, lut_f16, descs, tiles, x_rot, y, N, Kx, mode);                         \
++    ergo::x8::tiles_kernel<CODEC>(W, scales, su_sv, lut_f16, descs, tiles, x_rot, y, N, Kx, mode);                         \
+ }                                                                                                                      \
+-extern "C" __global__ __launch_bounds__(256, 2) void tf_ergo_x8_mma_k##K(                                              \
++extern "C" __global__ __launch_bounds__(256, 2) void P##_mma_##SFX(                                              \
+     const uint32_t* __restrict__ W, const uint16_t* __restrict__ scales, const uint16_t* __restrict__ su_sv,           \
+     const uint16_t* __restrict__ lut_f16, const ErgoTfq6Desc* __restrict__ descs, const uint4* __restrict__ tiles,     \
+     const __half* __restrict__ x16, const float* __restrict__ xscale, void* __restrict__ y,                            \
+     uint32_t N, uint32_t Kx, uint32_t mode) {                                                                          \
+     ERGO_PDL_WAIT();                                                                                                   \
+-    ergo::x8::mma_kernel<K, false>(W, scales, su_sv, lut_f16, descs, tiles, x16, xscale, y, N, Kx, mode);              \
++    ergo::x8::mma_kernel<CODEC, false>(W, scales, su_sv, lut_f16, descs, tiles, x16, xscale, y, N, Kx, mode);              \
+ }                                                                                                                      \
+-extern "C" __global__ __launch_bounds__(256, 2) void tf_ergo_x8_mma_ldsm_k##K(                                         \
++extern "C" __global__ __launch_bounds__(256, 2) void P##_mma_ldsm_##SFX(                                         \
+     const uint32_t* __restrict__ W, const uint16_t* __restrict__ scales, const uint16_t* __restrict__ su_sv,           \
+     const uint16_t* __restrict__ lut_f16, const ErgoTfq6Desc* __restrict__ descs, const uint4* __restrict__ tiles,     \
+     const __half* __restrict__ x16, const float* __restrict__ xscale, void* __restrict__ y,                            \
+     uint32_t N, uint32_t Kx, uint32_t mode) {                                                                          \
+     ERGO_PDL_WAIT();                                                                                                   \
+-    ergo::x8::mma_kernel<K, true>(W, scales, su_sv, lut_f16, descs, tiles, x16, xscale, y, N, Kx, mode);               \
++    ergo::x8::mma_kernel<CODEC, true>(W, scales, su_sv, lut_f16, descs, tiles, x16, xscale, y, N, Kx, mode);               \
+ }
+ 
+-TF_ERGO_X8(2)
+-TF_ERGO_X8(3)
+-TF_ERGO_X8(4)
++// mul1 (main branch): tf_ergo_x8_*_kK; pmul1x-f16 (k2.5 branch): tf_ergo_x8p_*_hK2 (K2 half bits)
++namespace ergo { namespace x8 {
++using Mul1K2 = Codec<4u, false>;
++using Mul1K3 = Codec<6u, false>;
++using Mul1K4 = Codec<8u, false>;
++using PairH4 = Codec<4u, true>;
++using PairH5 = Codec<5u, true>;
++using PairH6 = Codec<6u, true>;
++using PairH8 = Codec<8u, true>;
++} }
++TF_ERGO_X8_DEF(tf_ergo_x8, k2, ergo::x8::Mul1K2)
++TF_ERGO_X8_DEF(tf_ergo_x8, k3, ergo::x8::Mul1K3)
++TF_ERGO_X8_DEF(tf_ergo_x8, k4, ergo::x8::Mul1K4)
++TF_ERGO_X8_DEF(tf_ergo_x8p, h4, ergo::x8::PairH4)
++TF_ERGO_X8_DEF(tf_ergo_x8p, h5, ergo::x8::PairH5)
++TF_ERGO_X8_DEF(tf_ergo_x8p, h6, ergo::x8::PairH6)
++TF_ERGO_X8_DEF(tf_ergo_x8p, h8, ergo::x8::PairH8)
+ 
+ // Qualification: every byte sum's weight through the device's table path, and one tile's 256 weights in (row, col)
+ // order, for the host to compare with its own decode bit for bit. Grid 1, 32.
+@@ -544,3 +617,31 @@ extern "C" __global__ __launch_bounds__(32) void tf_ergo_x8_tile_check(const uin
+         out[row * 16u + col] = __half2float(*reinterpret_cast<const __half*>(lut_f16 + ergo::x8::sum_index(s[j])));
+     }
+ }
++
++// pmul1x-f16 qualification: one tile's 256 weights (S - 510) * 1774 / 2^18 in (row, col) order through the kernels'
++// decode (Codec::dec), at half-bit width k2 (4, 5, 6, 8). Grid 1, 32.
++template <uint32_t K2>
++__device__ __forceinline__ void x8p_tile_check(const uint32_t* __restrict__ tile, float* __restrict__ out) {
++    using C = ergo::x8::Codec<K2, true>;
++    const uint32_t lane = threadIdx.x;
++    const uint32_t sb = C::start_bit(lane), i0 = sb >> 5;
++    float q[8];
++    C::dec(tile[i0], tile[(i0 + 1u) % C::tw], tile[(i0 + 2u) % C::tw], sb & 31u, nullptr, q);
++    uint16_t w[8];
++    C::dec16(tile[i0], tile[(i0 + 1u) % C::tw], tile[(i0 + 2u) % C::tw], sb & 31u, nullptr, w);
++    for (uint32_t j = 0u; j < 8u; ++j) {
++        const uint32_t row = 2u * (lane & 3u) + (j & 1u) + 8u * ((j >> 1) & 1u), col = (lane >> 2) + 8u * (j >> 2);
++        // the fp16 form (tensor-core path) must equal the float form; a mismatch writes NaN
++        const float v = q[j] == __half2float(__ushort_as_half(w[j])) ? q[j] : __int_as_float(0x7FC00000);
++        out[row * 16u + col] = v * ergo::x8::kPmul1xScale;
++    }
++}
++extern "C" __global__ __launch_bounds__(32) void tf_ergo_x8p_tile_check(const uint32_t* __restrict__ tile, const uint16_t* __restrict__ lut_f16, uint32_t k2, float* __restrict__ out) {
++    (void)lut_f16;
++    switch (k2) {
++        case 4u: x8p_tile_check<4u>(tile, out); break;
++        case 5u: x8p_tile_check<5u>(tile, out); break;
++        case 6u: x8p_tile_check<6u>(tile, out); break;
++        default: x8p_tile_check<8u>(tile, out); break;
++    }
++}
+diff --git a/zig/src/families/ergo/cuda.zig b/zig/src/families/ergo/cuda.zig
+index 5de8b2c75..d8ca5daa5 100644
+--- a/zig/src/families/ergo/cuda.zig
++++ b/zig/src/families/ergo/cuda.zig
+@@ -107,9 +107,12 @@ pub const Kernels = struct {
+     finish: Function,
+     combine: Function,
+     bench_read: Function,
+-    /// exlr8 routed experts at K = 2, 3, 4 (ergo_exlr8.cuh), and the decode's qualification kernel
++    /// exlr8 routed experts (ergo_exlr8.cuh): mul1 at K = 2, 3, 4; pmul1x-f16 at half bits 4, 5, 6, 8 (K = 2, 2.5,
++    /// 3, 4); and the decodes' qualification kernels
+     x8: [3]X8Fns,
++    x8p: [4]X8Fns,
+     x8_tile_check: Function,
++    x8p_tile_check: Function,
+ 
+     pub const X8Fns = struct {
+         rows: Function,
+@@ -128,6 +131,17 @@ pub const Kernels = struct {
+                 .mma_ldsm = try mod.function("tf_ergo_x8_mma_ldsm_k" ++ n),
+             };
+         }
++        /// pmul1x-f16 at k2 half bits
++        fn loadPair(mod: cuda.Module, comptime k2: u32) !X8Fns {
++            const n = std.fmt.comptimePrint("{d}", .{k2});
++            return .{
++                .rows = try mod.function("tf_ergo_x8p_rows_h" ++ n),
++                .g = try mod.function("tf_ergo_x8p_g_h" ++ n),
++                .tiles = try mod.function("tf_ergo_x8p_tiles_h" ++ n),
++                .mma = try mod.function("tf_ergo_x8p_mma_h" ++ n),
++                .mma_ldsm = try mod.function("tf_ergo_x8p_mma_ldsm_h" ++ n),
++            };
++        }
+     };
+ 
+     pub fn load(d: *const Driver) !Kernels {
+@@ -221,6 +235,8 @@ pub const Kernels = struct {
+             .bench_read = try mod.function("tf_ergo_bench_read"),
+             .x8 = .{ try X8Fns.load(mod, 2), try X8Fns.load(mod, 3), try X8Fns.load(mod, 4) },
+             .x8_tile_check = try mod.function("tf_ergo_x8_tile_check"),
++            .x8p = .{ try X8Fns.loadPair(mod, 4), try X8Fns.loadPair(mod, 5), try X8Fns.loadPair(mod, 6), try X8Fns.loadPair(mod, 8) },
++            .x8p_tile_check = try mod.function("tf_ergo_x8p_tile_check"),
+         };
+     }
+ 
+@@ -424,8 +440,10 @@ pub const Moe = struct {
+     up_host: []Desc,
+     down_host: []Desc,
+     fmt: files.ExpertFmt,
+-    /// exlr8: the routed experts' width (2, 3 or 4 bits)
+-    x8k: u32 = 0,
++    /// exlr8: the routed experts' codebook and widths in half bits (mul1: 4, 6, 8; pmul1x-f16: 4, 5, 6, 8)
++    x8book: exlr8.Book = .mul1,
++    x8k2u: u32 = 0,
++    x8k2d: u32 = 0,
+     /// this rank's experts of this layer: [e0, e0 + el), cut by weight bytes
+     e0: u32,
+     el: u32,
+@@ -791,15 +809,13 @@ pub const Engine = struct {
+         const t = e.t;
+         const src = std.c.getenv("ERGO_X8_SRC") orelse return exlr8.readSlice(e.gpa, dir, li, t.ranks, t.rank);
+         const src_dir = std.mem.span(src);
+-        const shared_dir = if (std.c.getenv("ERGO_X8_SHARED")) |p| std.mem.span(p) else {
+-            std.log.err("ergo: ERGO_X8_SRC needs ERGO_X8_SHARED (the fetched shared-expert tensors)", .{});
+-            return error.Exlr8NoSharedTensors;
+-        };
++        // mul1: the fetched shared tensors (ERGO_X8_SHARED); pmul1x-f16: the release's own .k4 file
++        const shared_dir: []const u8 = if (std.c.getenv("ERGO_X8_SHARED")) |p| std.mem.span(p) else src_dir;
+         const mname = if (std.c.getenv("ERGO_X8_MANIFEST")) |p| std.mem.span(p) else "k2";
+         const mpath = try std.fmt.allocPrint(e.gpa, "{s}/manifests/exlr8-manifest-{s}.json", .{ src_dir, mname });
+         defer e.gpa.free(mpath);
+         const w = try exlr8.manifestWidths(e.gpa, e.io, mpath, li);
+-        var l = try exlr8.Layer.open(e.gpa, src_dir, shared_dir, li, w.k, w.shared_k, c.hidden, c.moe_inter, c.shared_inter, c.experts);
++        var l = try exlr8.Layer.open(e.gpa, src_dir, shared_dir, li, w, c.hidden, c.moe_inter, c.shared_inter, c.experts);
+         defer l.close();
+         const bufs = try exlr8.buildSlices(e.gpa, &l, li, t.ranks, t.rank, t.rank + 1);
+         defer e.gpa.free(bufs);
+@@ -874,7 +890,7 @@ pub const Engine = struct {
+         defer e.gpa.free(rest);
+         errdefer words.free();
+         if (h.hidden != c.hidden or h.inter != c.moe_inter or h.shared_inter != c.shared_inter or h.experts != c.experts or
+-            h.world != t.ranks or h.rank != t.rank or h.k < 2 or h.k > 4) return error.Exlr8Geometry;
++            h.world != t.ranks or h.rank != t.rank or !h.known()) return error.Exlr8Geometry;
+         const g = h.geom();
+         if (g.mq() != e.mq or g.hq() != e.hq or g.sq() != t.localShared()) return error.Exlr8Geometry;
+         const el: usize = c.experts;
+@@ -897,8 +913,8 @@ pub const Engine = struct {
+         errdefer e.gpa.free(dn_d);
+         for (0..el) |i| {
+             const o = exlr8.offsets(g, i);
+-            up_d[i] = .{ .word_off = o.up_word, .sc_off = o.up_sc, .su_off = o.up_su, .sv_off = o.up_sv, .rate_x2 = 2 * h.k, .flags = 0 };
+-            dn_d[i] = .{ .word_off = o.down_word, .sc_off = o.down_sc, .su_off = o.down_su, .sv_off = o.down_sv, .rate_x2 = 2 * h.k, .flags = 0 };
++            up_d[i] = .{ .word_off = o.up_word, .sc_off = o.up_sc, .su_off = o.up_su, .sv_off = o.up_sv, .rate_x2 = g.k2u, .flags = 0 };
++            dn_d[i] = .{ .word_off = o.down_word, .sc_off = o.down_sc, .su_off = o.down_su, .sv_off = o.down_sv, .rate_x2 = g.k2d, .flags = 0 };
+         }
+         // the shared expert: this rank's halves, W rounded to bf16 once, then the dense packing
+         const vecs: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, sec(rest, base, h.vecs_off, h.vecs_len)));
+@@ -927,7 +943,9 @@ pub const Engine = struct {
+             .up_host = up_d,
+             .down_host = dn_d,
+             .fmt = .exlr8,
+-            .x8k = h.k,
++            .x8book = g.book,
++            .x8k2u = g.k2u,
++            .x8k2d = g.k2d,
+             .e0 = 0,
+             .el = @intCast(el),
+         };
+@@ -1785,7 +1803,7 @@ pub const Engine = struct {
+             a.add(sk);
+             a.add(mode);
+             // verify_group: rows > 1 decode an expert's block once for every slot that picked it (the same partials)
+-            const kf = if (e.o.verify_group and rows > 1 and sk > 1) e.kGroup(m) else e.kRows(m);
++            const kf = if (e.o.verify_group and rows > 1 and sk > 1) e.kGroup(m, is_up) else e.kRows(m, is_up);
+             try e.go(kf, (N / 128) * sk, S, 256, &a);
+             if (sk > 1) {
+                 var f: launch.Args = .{};
+@@ -1869,7 +1887,7 @@ pub const Engine = struct {
+                     a.add(N);
+                     a.add(Kx);
+                     a.add(@as(u32, if (is_up) 2 else 0));
+-                    try e.go(e.mmaKernelFor(m), N / 128, b64[1], 256, &a);
++                    try e.go(e.mmaKernelFor(m, is_up), N / 128, b64[1], 256, &a);
+                 } else {
+                     var a: launch.Args = .{};
+                     a.add(m.words.ptr);
+@@ -1883,7 +1901,7 @@ pub const Engine = struct {
+                     a.add(N);
+                     a.add(Kx);
+                     a.add(@as(u32, if (is_up) 2 else 0));
+-                    try e.go(e.kTiles(m), N / 128, bt[1], 256, &a);
++                    try e.go(e.kTiles(m, is_up), N / 128, bt[1], 256, &a);
+                 }
+             };
+             {
+@@ -2416,19 +2434,30 @@ pub const Engine = struct {
+         };
+     }
+ 
+-    /// The float-activation kernels of a layer's format: TFQ5's, or exlr8's at the layer's width.
+-    fn kRows(e: *const Engine, m: *const Moe) Function {
+-        return if (m.fmt == .exlr8) e.k.x8[m.x8k - 2].rows else e.k.tfq5;
++    /// exlr8's kernels for one projection of a layer: its codebook at the projection's width.
++    pub fn x8Fns(e: *const Engine, m: *const Moe, is_up: bool) *const Kernels.X8Fns {
++        const k2 = if (is_up) m.x8k2u else m.x8k2d;
++        if (m.x8book == .mul1) return &e.k.x8[k2 / 2 - 2];
++        return &e.k.x8p[switch (k2) {
++            4 => 0,
++            5 => 1,
++            6 => 2,
++            else => 3,
++        }];
++    }
++    /// The float-activation kernels of a layer's format: TFQ5's, or exlr8's at the projection's width.
++    fn kRows(e: *const Engine, m: *const Moe, is_up: bool) Function {
++        return if (m.fmt == .exlr8) e.x8Fns(m, is_up).rows else e.k.tfq5;
+     }
+-    fn kGroup(e: *const Engine, m: *const Moe) Function {
+-        return if (m.fmt == .exlr8) e.k.x8[m.x8k - 2].g else e.k.tfq5_g;
++    fn kGroup(e: *const Engine, m: *const Moe, is_up: bool) Function {
++        return if (m.fmt == .exlr8) e.x8Fns(m, is_up).g else e.k.tfq5_g;
+     }
+-    fn kTiles(e: *const Engine, m: *const Moe) Function {
+-        return if (m.fmt == .exlr8) e.k.x8[m.x8k - 2].tiles else e.k.tfq5_tiles;
++    fn kTiles(e: *const Engine, m: *const Moe, is_up: bool) Function {
++        return if (m.fmt == .exlr8) e.x8Fns(m, is_up).tiles else e.k.tfq5_tiles;
+     }
+     /// exlr8 has one tensor-core form (next block's words prefetched); ERGO_MMA_LDSM picks ldmatrix for x
+-    fn mmaKernelFor(e: *const Engine, m: *const Moe) Function {
+-        if (m.fmt == .exlr8) return if (e.o.mma_ldsm) e.k.x8[m.x8k - 2].mma_ldsm else e.k.x8[m.x8k - 2].mma;
++    fn mmaKernelFor(e: *const Engine, m: *const Moe, is_up: bool) Function {
++        if (m.fmt == .exlr8) return if (e.o.mma_ldsm) e.x8Fns(m, is_up).mma_ldsm else e.x8Fns(m, is_up).mma;
+         return e.mmaKernel();
+     }
+ 
+@@ -2460,7 +2489,7 @@ pub const Engine = struct {
+         a.add(N);
+         a.add(Kx);
+         a.add(@as(u32, if (is_up) 2 else 0));
+-        try e.go(e.mmaKernelFor(m), N / 128, b64[1], 256, &a);
++        try e.go(e.mmaKernelFor(m, is_up), N / 128, b64[1], 256, &a);
+     }
+ 
+     /// The own-channel sums side by side, then the shared expert's sum (as expertsSplitPrompt ends).
+@@ -2756,7 +2785,7 @@ pub const Engine = struct {
+             a.add(N);
+             a.add(K);
+             a.add(mode);
+-            return e.go(e.kTiles(m), N / 128, e.n_tiles, 256, &a);
++            return e.go(e.kTiles(m, is_up), N / 128, e.n_tiles, 256, &a);
+         }
+         {
+             var a: launch.Args = .{};
+@@ -2775,7 +2804,7 @@ pub const Engine = struct {
+             a.add(m.el);
+             a.add(split);
+             a.add(mode);
+-            try e.go(e.kRows(m), (N / 128) * split, slots, 256, &a);
++            try e.go(e.kRows(m, is_up), (N / 128) * split, slots, 256, &a);
+         }
+         if (split > 1) {
+             var a: launch.Args = .{};
+@@ -2938,7 +2967,7 @@ pub const Engine = struct {
+                     a.add(N);
+                     a.add(K);
+                     a.add(@as(u32, if (is_up) 2 else 0));
+-                    try e.go(if (five) e.kTiles(m) else e.k.tfq6_tiles, N / 128, bt[1], 256, &a);
++                    try e.go(if (five) e.kTiles(m, is_up) else e.k.tfq6_tiles, N / 128, bt[1], 256, &a);
+                 }
+             }
+             {
+diff --git a/zig/src/families/ergo/exlr8.zig b/zig/src/families/ergo/exlr8.zig
+index b2639e918..5589e18fc 100644
+--- a/zig/src/families/ergo/exlr8.zig
++++ b/zig/src/families/ergo/exlr8.zig
+@@ -26,9 +26,23 @@ pub const mul1_mul: u32 = 0x83DCD12D;
+ const mul1_scale_bits: u16 = 0x1EEE;
+ const mul1_bias_bits: u16 = 0xC931;
+ 
+-/// The slice file's tag ("EX8S") and version.
++/// The slice file's tag ("EX8S") and versions: 1 = mul1 (one integer K for routed up and down, `k` / `shared_k` in
++/// bits), 2 = pmul1x-f16 (`k` = up, `k2_down` = down, `shared_k` = shared, all in half bits).
+ pub const slice_magic: u32 = 0x53385845;
+ pub const slice_version: u32 = 1;
++pub const slice_version_pair: u32 = 2;
++
++/// The release's codebooks (slice header `codebook`): mul1 (main branch, E4M3-rounded values) and pmul1x-f16 (the
++/// k2.5 branch, exlr8-2p5: a 20-bit state gives a pair of values, (S - 510) * fp16(0x1EEE) exactly; Tessera
++/// trellis_elem.h scalar_elem, kindlingai/tessera, MIT). See tools/ergo-exlr8/K25-FORMAT.md.
++pub const Book = enum(u32) { mul1 = 1, pmul1x = 3 };
++pub const pmul1x_mul1: u32 = 0x13755EC1;
++pub const pmul1x_mul2: u32 = 0xF8D9B559;
++/// fp16 0x1EEE = 1774 / 2^18 (Tessera's MUL1_SCALE): (S - 510) times it is exact in fp32.
++pub const pmul1x_scale: f32 = 1774.0 / 262144.0;
++
++/// A layer's widths in half bits (K = 2, 2.5, 3, 4 -> 4, 5, 6, 8) and its codebook.
++pub const Widths = struct { book: Book, k2u: u32, k2d: u32, k2s: u32 };
+ 
+ fn half(bits: u16) f64 {
+     return @as(f16, @bitCast(bits));
+@@ -108,6 +122,56 @@ pub inline fn halfBytes(k: u32, hidden: usize) usize {
+     return hidden / 16 * 8 * tileBytes(k);
+ }
+ 
++/// Bytes of a tile and of a half at k2 half bits a value.
++pub inline fn tileBytes2(k2: u32) usize {
++    return 16 * @as(usize, k2);
++}
++pub inline fn halfBytes2(k2: u32, hidden: usize) usize {
++    return hidden / 16 * 8 * tileBytes2(k2);
++}
++
++/// `n` (<= 32) stream bits from bit `start` of a tile's circular stream (ring bits, MSB first in little-endian words).
++fn streamBits(tile: []const u8, ring: usize, start: usize, n: u6) u32 {
++    const nw = ring / 32;
++    const q = start / 32;
++    const off: u6 = @intCast(start % 32);
++    const w: u64 = (@as(u64, word(tile, q)) << 32) | word(tile, (q + 1) % nw);
++    const sh: u6 = @intCast(64 - @as(u32, n));
++    return @truncate((w << off) >> sh);
++}
++
++/// pmul1x-f16: pair q's 20-bit state (the bits ending at k2 (q + 1)).
++pub fn pairState(k2: u32, tile: []const u8, q: usize) u32 {
++    const ring = 128 * @as(usize, k2);
++    return streamBits(tile, ring, (k2 * (q + 1) + ring - 20) % ring, 20);
++}
++
++/// pmul1x-f16: the pair's byte sums (S_even, S_odd), each 0 .. 1020.
++pub inline fn pmul1xSums(state: u32) [2]u32 {
++    const x1 = state *% pmul1x_mul1;
++    const x2 = state *% pmul1x_mul2;
++    const b = struct {
++        fn f(x: u32, i: u5) u32 {
++            return (x >> i) & 255;
++        }
++    }.f;
++    return .{ b(x1, 0) + b(x1, 8) + b(x2, 16) + b(x2, 24), b(x1, 16) + b(x1, 24) + b(x2, 0) + b(x2, 8) };
++}
++
++/// A tile's 256 weights as out[row][col] (row the input side) in either codebook at k2 half bits.
++pub fn decodeTileBook(book: Book, k2: u32, tile: []const u8, out: *[16][16]f32) void {
++    switch (book) {
++        .mul1 => decodeTile(k2 / 2, tile, out),
++        .pmul1x => for (0..128) |q| {
++            const s = pmul1xSums(pairState(k2, tile, q));
++            for (0..2) |i| {
++                const at = placement(2 * q + i);
++                out[at[0]][at[1]] = @as(f32, @floatFromInt(@as(i32, @intCast(s[i])) - 510)) * pmul1x_scale;
++            }
++        },
++    }
++}
++
+ fn word(tile: []const u8, i: usize) u32 {
+     return std.mem.readInt(u32, tile[4 * i ..][0..4], .little);
+ }
+@@ -154,10 +218,10 @@ fn fwht(v: []f64, stride: usize) void {
+ 
+ /// One 128 x 128 block of the device layout (64 tiles at 8 (input group) + output group) as W[in][out] =
+ /// su[in] (Hb T Hb)[in][out] sv[out] / 128 in fp64, `scale` the block's own factor.
+-pub fn reconstructBlock(k: u32, blk: []const u8, su: []const f32, sv: []const f32, scale: f64, out: *[128 * 128]f64) void {
++pub fn reconstructBlock(book: Book, k2: u32, blk: []const u8, su: []const f32, sv: []const f32, scale: f64, out: *[128 * 128]f64) void {
+     var t: [16][16]f32 = undefined;
+     for (0..8) |ti| for (0..8) |to| {
+-        decodeTile(k, blk[(8 * ti + to) * tileBytes(k) ..][0..tileBytes(k)], &t);
++        decodeTileBook(book, k2, blk[(8 * ti + to) * tileBytes2(k2) ..][0..tileBytes2(k2)], &t);
+         for (0..16) |r| for (0..16) |c| {
+             out[(16 * ti + r) * 128 + 16 * to + c] = t[r][c];
+         };
+@@ -172,9 +236,9 @@ pub fn reconstructBlock(k: u32, blk: []const u8, su: []const f32, sv: []const f3
+ /// y = sv * H(sum over column blocks of scale * Q^T * H(su * x)) in fp64 for one projection in the device layout:
+ /// rows (outputs) r, columns (inputs) c, block (br, bc) at (br * c / 128 + bc) blocks, scales [r / 128][c / 128].
+ /// The engine's kernels compute the same sums in fp32 (fp16 inputs on tensor cores for prompt rows).
+-pub fn matvecRef(gpa: std.mem.Allocator, k: u32, bytes: []const u8, scales: []const u16, r: usize, c: usize, su: []const u16, sv: []const u16, x: []const f32, y: []f64) !void {
++pub fn matvecRef(gpa: std.mem.Allocator, book: Book, k2: u32, bytes: []const u8, scales: []const u16, r: usize, c: usize, su: []const u16, sv: []const u16, x: []const f32, y: []f64) !void {
+     const nbc = c / 128;
+-    const bb = 64 * tileBytes(k);
++    const bb = 64 * tileBytes2(k2);
+     if (bytes.len != (r / 128) * nbc * bb or scales.len != (r / 128) * nbc or su.len != c or sv.len != r) return error.BadExlr8Part;
+     const xr = try gpa.alloc(f64, c);
+     defer gpa.free(xr);
+@@ -193,7 +257,7 @@ pub fn matvecRef(gpa: std.mem.Allocator, k: u32, bytes: []const u8, scales: []co
+             const s = half(scales[br * nbc + bc]);
+             var part: [128]f64 = @splat(0);
+             for (0..8) |ti| for (0..8) |to| {
+-                decodeTile(k, blk[(8 * ti + to) * tileBytes(k) ..][0..tileBytes(k)], &t);
++                decodeTileBook(book, k2, blk[(8 * ti + to) * tileBytes2(k2) ..][0..tileBytes2(k2)], &t);
+                 for (0..16) |rr| for (0..16) |cc| {
+                     part[16 * to + cc] += @as(f64, t[rr][cc]) * xr[bc * 128 + 16 * ti + rr];
+                 };
+@@ -284,18 +348,20 @@ pub const St = struct {
+     }
+ };
+ 
+-/// One MoE layer of the release: the index file's tables at width `k` (routed) and the shared expert's K4 bytes.
++/// One MoE layer of the release: the index file's tables (routed: up at width k2u, down at k2d; shared at k2s) and the
++/// trellis files. Main branch (mul1): one integer K for up and down, the shared expert's K4 bytes from a fetched file
++/// (fetch_k4shared.py). k2.5 branch (pmul1x-f16, exlr8-v4): the index's tables live under each projection's own
++/// width tag (k2, k2p5, k3, k4), the shared expert in the layer's own .k4 file (absolute offsets).
+ pub const Layer = struct {
+     gpa: std.mem.Allocator,
+-    k: u32,
+-    shared_k: u32,
++    w: Widths,
+     hidden: usize,
+     inter: usize,
+     shared_inter: usize,
+     experts: usize,
+     signs_in: []i8,
+     signs_out: []i8,
+-    index: []u64, // [experts][2][halves][offset, length]
++    index: []u64, // [experts][2][halves][offset, length] (up from k2u's table, down from k2d's)
+     sums: []u64, // [experts][2][halves]
+     up_su_block: []u16, // [experts][hidden / 128]
+     down_sv_block: []u16,
+@@ -307,30 +373,39 @@ pub const Layer = struct {
+     sh_down_sv_block: []u16,
+     sh_up_svh: []u16,
+     sh_down_suh: []u16,
+-    /// the trellis file (routed) and the fetched shared tensors (null: no shared expert asked for)
+-    trellis: *St,
++    /// the routed trellis files (up, down: the same file when the widths are equal) and the shared expert's
++    /// (null: no shared expert asked for)
++    up_file: *St,
++    down_file: *St,
+     shared: ?*St,
+ 
+-    /// `dir` holds experts/exlr8-layer-LLL.{index,kK}.safetensors; `shared_dir` the fetched
+-    /// exlr8-layer-LLL.k4shared.safetensors (fetch_k4shared.py), or null.
+-    pub fn open(gpa: std.mem.Allocator, dir: []const u8, shared_dir: ?[]const u8, li: usize, k: u32, shared_k: u32, hidden: usize, inter: usize, shared_inter: usize, experts: usize) !Layer {
++    /// The index tag of a width in half bits: 4 -> "k2", 5 -> "k2p5".
++    pub fn tag(buf: []u8, k2: u32) ![]const u8 {
++        return if (k2 % 2 == 0) std.fmt.bufPrint(buf, "k{d}", .{k2 / 2}) else std.fmt.bufPrint(buf, "k{d}p5", .{k2 / 2});
++    }
++
++    /// `dir` holds experts/exlr8-layer-LLL.{index,<tag>}.safetensors; mul1: `shared_dir` holds the fetched
++    /// exlr8-layer-LLL.k4shared.safetensors (fetch_k4shared.py), or null; pmul1x: the shared expert is read from the
++    /// release itself (`shared_dir` non-null asks for it, its value is not used).
++    pub fn open(gpa: std.mem.Allocator, dir: []const u8, shared_dir: ?[]const u8, li: usize, w: Widths, hidden: usize, inter: usize, shared_inter: usize, experts: usize) !Layer {
+         var nb: [96]u8 = undefined;
+         const ex_dir = try std.fs.path.join(gpa, &.{ dir, "experts" });
+         defer gpa.free(ex_dir);
+         const idx = try St.open(gpa, ex_dir, try std.fmt.bufPrint(&nb, "exlr8-layer-{d:0>3}.index.safetensors", .{li}));
+         defer idx.close();
+         const cb = idx.metaStr("codebook") orelse "";
+-        if (!std.mem.startsWith(u8, cb, "mul1 0x83DCD12D")) {
+-            std.log.err("exlr8: layer {d}: codebook \"{s}\" is not mul1 0x83DCD12D", .{ li, cb });
++        const want_cb: []const u8 = if (w.book == .mul1) "mul1 0x83DCD12D" else "pmul1x-f16";
++        if (!std.mem.startsWith(u8, cb, want_cb)) {
++            std.log.err("exlr8: layer {d}: codebook \"{s}\" is not {s}", .{ li, cb, want_cb });
+             return error.Exlr8CodebookNotSupported;
+         }
++        if (w.book == .mul1 and (w.k2u != w.k2d or w.k2u % 2 != 0 or w.k2s % 2 != 0)) return error.Exlr8MixedWidthsNotSupported;
+         const halves = inter / 128;
+         const sh_halves = shared_inter / 128;
+         const nbh = hidden / 128;
+         var l: Layer = undefined;
+         l.gpa = gpa;
+-        l.k = k;
+-        l.shared_k = shared_k;
++        l.w = w;
+         l.hidden = hidden;
+         l.inter = inter;
+         l.shared_inter = shared_inter;
+@@ -345,29 +420,58 @@ pub const Layer = struct {
+             }
+         }.t;
+         var tb: [64]u8 = undefined;
++        var ub: [8]u8 = undefined;
++        var db: [8]u8 = undefined;
++        var sb: [8]u8 = undefined;
++        const tu = try tag(&ub, w.k2u);
++        const td = try tag(&db, w.k2d);
++        const ts = try tag(&sb, w.k2s);
+         l.signs_in = try g(idx, gpa, i8, "signs.in", hidden);
+         l.signs_out = try g(idx, gpa, i8, "signs.out", hidden);
+-        l.index = try g(idx, gpa, u64, try std.fmt.bufPrint(&tb, "k{d}.index", .{k}), experts * 2 * halves * 2);
+-        l.sums = try g(idx, gpa, u64, try std.fmt.bufPrint(&tb, "k{d}.checksum", .{k}), experts * 2 * halves);
+-        l.up_su_block = try g(idx, gpa, u16, try std.fmt.bufPrint(&tb, "k{d}.up.su_block", .{k}), experts * nbh);
+-        l.down_sv_block = try g(idx, gpa, u16, try std.fmt.bufPrint(&tb, "k{d}.down.sv_block", .{k}), experts * nbh);
+-        l.up_svh = try g(idx, gpa, u16, try std.fmt.bufPrint(&tb, "k{d}.up.svh", .{k}), experts * inter);
+-        l.down_suh = try g(idx, gpa, u16, try std.fmt.bufPrint(&tb, "k{d}.down.suh", .{k}), experts * inter);
+-        l.sh_index = try g(idx, gpa, u64, try std.fmt.bufPrint(&tb, "shared.k{d}.index", .{shared_k}), 2 * sh_halves * 2);
+-        l.sh_sums = try g(idx, gpa, u64, try std.fmt.bufPrint(&tb, "shared.k{d}.checksum", .{shared_k}), 2 * sh_halves);
+-        l.sh_up_su_block = try g(idx, gpa, u16, try std.fmt.bufPrint(&tb, "shared.k{d}.up.su_block", .{shared_k}), nbh);
+-        l.sh_down_sv_block = try g(idx, gpa, u16, try std.fmt.bufPrint(&tb, "shared.k{d}.down.sv_block", .{shared_k}), nbh);
+-        l.sh_up_svh = try g(idx, gpa, u16, try std.fmt.bufPrint(&tb, "shared.k{d}.up.svh", .{shared_k}), shared_inter);
+-        l.sh_down_suh = try g(idx, gpa, u16, try std.fmt.bufPrint(&tb, "shared.k{d}.down.suh", .{shared_k}), shared_inter);
++        // index and checksums: up rows from the up width's table, down rows from the down width's
++        const iu = try g(idx, gpa, u64, try std.fmt.bufPrint(&tb, "{s}.index", .{tu}), experts * 2 * halves * 2);
++        defer gpa.free(iu);
++        const id = try g(idx, gpa, u64, try std.fmt.bufPrint(&tb, "{s}.index", .{td}), experts * 2 * halves * 2);
++        defer gpa.free(id);
++        const su = try g(idx, gpa, u64, try std.fmt.bufPrint(&tb, "{s}.checksum", .{tu}), experts * 2 * halves);
++        defer gpa.free(su);
++        const sd = try g(idx, gpa, u64, try std.fmt.bufPrint(&tb, "{s}.checksum", .{td}), experts * 2 * halves);
++        defer gpa.free(sd);
++        l.index = try gpa.alloc(u64, experts * 2 * halves * 2);
++        l.sums = try gpa.alloc(u64, experts * 2 * halves);
++        for (0..experts) |e| {
++            const a = e * 2 * halves;
++            @memcpy(l.index[2 * a ..][0 .. 2 * halves], iu[2 * a ..][0 .. 2 * halves]);
++            @memcpy(l.index[2 * (a + halves) ..][0 .. 2 * halves], id[2 * (a + halves) ..][0 .. 2 * halves]);
++            @memcpy(l.sums[a..][0..halves], su[a..][0..halves]);
++            @memcpy(l.sums[a + halves ..][0..halves], sd[a + halves ..][0..halves]);
++        }
++        l.up_su_block = try g(idx, gpa, u16, try std.fmt.bufPrint(&tb, "{s}.up.su_block", .{tu}), experts * nbh);
++        l.down_sv_block = try g(idx, gpa, u16, try std.fmt.bufPrint(&tb, "{s}.down.sv_block", .{td}), experts * nbh);
++        l.up_svh = try g(idx, gpa, u16, try std.fmt.bufPrint(&tb, "{s}.up.svh", .{tu}), experts * inter);
++        l.down_suh = try g(idx, gpa, u16, try std.fmt.bufPrint(&tb, "{s}.down.suh", .{td}), experts * inter);
++        l.sh_index = try g(idx, gpa, u64, try std.fmt.bufPrint(&tb, "shared.{s}.index", .{ts}), 2 * sh_halves * 2);
++        l.sh_sums = try g(idx, gpa, u64, try std.fmt.bufPrint(&tb, "shared.{s}.checksum", .{ts}), 2 * sh_halves);
++        l.sh_up_su_block = try g(idx, gpa, u16, try std.fmt.bufPrint(&tb, "shared.{s}.up.su_block", .{ts}), nbh);
++        l.sh_down_sv_block = try g(idx, gpa, u16, try std.fmt.bufPrint(&tb, "shared.{s}.down.sv_block", .{ts}), nbh);
++        l.sh_up_svh = try g(idx, gpa, u16, try std.fmt.bufPrint(&tb, "shared.{s}.up.svh", .{ts}), shared_inter);
++        l.sh_down_suh = try g(idx, gpa, u16, try std.fmt.bufPrint(&tb, "shared.{s}.down.suh", .{ts}), shared_inter);
+         if (idx.map.get("shared.signs.in") != null) return error.Exlr8SharedSignsNotSupported;
+-        l.trellis = try St.open(gpa, ex_dir, try std.fmt.bufPrint(&nb, "exlr8-layer-{d:0>3}.k{d}.safetensors", .{ li, k }));
+-        const tcb = l.trellis.metaStr("codebook") orelse "";
+-        if (!std.mem.startsWith(u8, tcb, "mul1 0x83DCD12D")) return error.Exlr8CodebookNotSupported;
++        const fcb: []const u8 = if (w.book == .mul1) "mul1 0x83DCD12D" else "pmul1x-f16 (0x13755EC1, 0xF8D9B559";
++        l.up_file = try St.open(gpa, ex_dir, try std.fmt.bufPrint(&nb, "exlr8-layer-{d:0>3}.{s}.safetensors", .{ li, tu }));
++        if (!std.mem.startsWith(u8, l.up_file.metaStr("codebook") orelse "", fcb)) return error.Exlr8CodebookNotSupported;
++        l.down_file = l.up_file;
++        if (w.k2d != w.k2u) {
++            l.down_file = try St.open(gpa, ex_dir, try std.fmt.bufPrint(&nb, "exlr8-layer-{d:0>3}.{s}.safetensors", .{ li, td }));
++            if (!std.mem.startsWith(u8, l.down_file.metaStr("codebook") orelse "", fcb)) return error.Exlr8CodebookNotSupported;
++        }
+         l.shared = null;
+-        if (shared_dir) |sd| {
+-            l.shared = try St.open(gpa, sd, try std.fmt.bufPrint(&nb, "exlr8-layer-{d:0>3}.k{d}shared.safetensors", .{ li, shared_k }));
+-            const scb = l.shared.?.metaStr("codebook") orelse "";
+-            if (!std.mem.startsWith(u8, scb, "mul1 0x83DCD12D")) return error.Exlr8CodebookNotSupported;
++        if (shared_dir) |sdir| {
++            l.shared = if (w.book == .mul1)
++                try St.open(gpa, sdir, try std.fmt.bufPrint(&nb, "exlr8-layer-{d:0>3}.k{d}shared.safetensors", .{ li, w.k2s / 2 }))
++            else
++                try St.open(gpa, ex_dir, try std.fmt.bufPrint(&nb, "exlr8-layer-{d:0>3}.{s}.safetensors", .{ li, ts }));
++            if (!std.mem.startsWith(u8, l.shared.?.metaStr("codebook") orelse "", fcb)) return error.Exlr8CodebookNotSupported;
+         }
+         return l;
+     }
+@@ -378,7 +482,8 @@ pub const Layer = struct {
+         inline for (.{ l.up_su_block, l.down_sv_block, l.up_svh, l.down_suh, l.sh_up_su_block, l.sh_down_sv_block, l.sh_up_svh, l.sh_down_suh }) |v| gpa.free(v);
+         gpa.free(l.signs_in);
+         gpa.free(l.signs_out);
+-        l.trellis.close();
++        if (l.down_file != l.up_file) l.down_file.close();
++        l.up_file.close();
+         if (l.shared) |s| s.close();
+     }
+ 
+@@ -392,13 +497,18 @@ pub const Layer = struct {
+         return h.final();
+     }
+ 
++    /// Half bytes of a routed projection (0 up, 1 down).
++    pub fn halfLen(l: *const Layer, proj: usize) usize {
++        return halfBytes2(if (proj == 0) l.w.k2u else l.w.k2d, l.hidden);
++    }
++
+     /// Routed expert e's projection (0 up, 1 down), all of its halves in order, read and checked half by half.
+     pub fn expertRaw(l: *const Layer, e: usize, proj: usize, out: []u8) !void {
+         const halves = l.inter / 128;
+-        const hb = halfBytes(l.k, l.hidden);
++        const hb = l.halfLen(proj);
+         if (out.len != halves * hb) return error.BadExlr8Part;
+         const nbh = l.hidden / 128;
+-        const tf = l.trellis;
++        const tf = if (proj == 0) l.up_file else l.down_file;
+         for (0..halves) |h| {
+             const at = ((e * 2 + proj) * halves + h) * 2;
+             if (l.index[at + 1] != hb) return error.BadExlr8Index;
+@@ -417,69 +527,102 @@ pub const Layer = struct {
+     pub fn sharedRaw(l: *const Layer, proj: usize, h0: usize, n: usize, out: []u8) !void {
+         const st = l.shared orelse return error.Exlr8NoSharedTensors;
+         const halves = l.shared_inter / 128;
+-        const hb = halfBytes(l.shared_k, l.hidden);
++        const hb = halfBytes2(l.w.k2s, l.hidden);
+         if (out.len != n * hb or h0 + n > halves) return error.BadExlr8Part;
+-        var tb: [48]u8 = undefined;
+-        const ent = try st.get(try std.fmt.bufPrint(&tb, "shared.trellis.{s}.mul1", .{if (proj == 0) "up" else "down"}));
+-        const src_off = std.fmt.parseInt(u64, st.metaStr(try std.fmt.bufPrint(&tb, "shared.trellis.{s}.mul1.source_offset", .{if (proj == 0) "up" else "down"})) orelse return error.BadExlr8Shared, 10) catch return error.BadExlr8Shared;
+-        if (ent.end - ent.begin != halves * hb) return error.BadExlr8Shared;
++        var tb: [64]u8 = undefined;
++        const pn = if (proj == 0) "up" else "down";
++        // file offset of the index's offset 0: mul1's fetched file holds the tensor alone (its source_offset says
++        // where it sat in the release); pmul1x's offsets are the release file's own
++        var lo: u64 = undefined;
++        var hi: u64 = undefined;
++        var delta: i64 = 0;
++        if (l.w.book == .mul1) {
++            const ent = try st.get(try std.fmt.bufPrint(&tb, "shared.trellis.{s}.mul1", .{pn}));
++            const src_off = std.fmt.parseInt(u64, st.metaStr(try std.fmt.bufPrint(&tb, "shared.trellis.{s}.mul1.source_offset", .{pn})) orelse return error.BadExlr8Shared, 10) catch return error.BadExlr8Shared;
++            if (ent.end - ent.begin != halves * hb) return error.BadExlr8Shared;
++            lo = src_off;
++            hi = src_off + halves * hb;
++            delta = @as(i64, @intCast(ent.begin)) - @as(i64, @intCast(src_off));
++        } else {
++            const ent = try st.get(try std.fmt.bufPrint(&tb, "shared.trellis.{s}.pmul1x-f16", .{pn}));
++            if (ent.end - ent.begin != halves * hb) return error.BadExlr8Shared;
++            lo = ent.begin;
++            hi = ent.end;
++        }
+         for (h0..h0 + n) |h| {
+             const at = (proj * halves + h) * 2;
+-            if (l.sh_index[at + 1] != hb or l.sh_index[at] < src_off or l.sh_index[at] + hb > src_off + halves * hb) return error.BadExlr8Index;
++            if (l.sh_index[at + 1] != hb or l.sh_index[at] < lo or l.sh_index[at] + hb > hi) return error.BadExlr8Index;
+             const dst = out[(h - h0) * hb ..][0..hb];
+-            try st.f.read(ent.begin + (l.sh_index[at] - src_off), dst);
++            try st.f.read(@intCast(@as(i64, @intCast(l.sh_index[at])) + delta), dst);
+             const chan = if (proj == 0) l.sh_up_svh[128 * h ..][0..128] else l.sh_down_suh[128 * h ..][0..128];
+             const block = if (proj == 0) l.sh_up_su_block else l.sh_down_sv_block;
+             if (halfSum(dst, chan, block) != l.sh_sums[proj * halves + h]) {
+-                std.log.err("exlr8: shared {s} half {d} fails the index's xxh64", .{ if (proj == 0) "up" else "down", h });
++                std.log.err("exlr8: shared {s} half {d} fails the index's xxh64", .{ pn, h });
+                 return error.Exlr8ChecksumMismatch;
+             }
+         }
+     }
+ };
+ 
+-/// A manifest's (manifests/exlr8-manifest-NAME.json) widths for layer li: one K for every routed half and one for
+-/// every shared half (this engine's kernels take one width a projection; a mixed layer is refused).
+-pub fn manifestWidths(gpa: std.mem.Allocator, io: std.Io, path: []const u8, li: usize) !struct { k: u32, shared_k: u32 } {
++/// A manifest's (manifests/exlr8-manifest-NAME.json) widths for layer li, in half bits, and its codebook (pmul1x-f16
++/// when `requires.trellis` names it, else mul1). Each of routed up, routed down and shared takes one width (mul1:
++/// up = down, as its slice holds one K).
++pub fn manifestWidths(gpa: std.mem.Allocator, io: std.Io, path: []const u8, li: usize) !Widths {
+     const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
+     defer gpa.free(text);
+     var doc = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
+     defer doc.deinit();
+     const fmt = doc.value.object.get("format") orelse return error.BadExlr8Manifest;
+     if (fmt != .string or !std.mem.startsWith(u8, fmt.string, "exlr8-")) return error.BadExlr8Manifest;
++    var book: Book = .mul1;
++    if (doc.value.object.get("requires")) |rq| if (rq == .object) if (rq.object.get("trellis")) |tr| if (tr == .array) for (tr.array.items) |x| {
++        if (x == .string and std.mem.endsWith(u8, x.string, "pmul1x-f16")) book = .pmul1x;
++    };
+     var nb: [16]u8 = undefined;
+     const layers = (doc.value.object.get("layers") orelse return error.BadExlr8Manifest).object;
+     const lv = (layers.get(try std.fmt.bufPrint(&nb, "{d}", .{li})) orelse return error.BadExlr8Manifest).object;
+     const One = struct {
+-        // every integer in v (an integer, or nested arrays of them) must be the same; returns it
++        // every width in v (a number, or nested arrays of them) must be the same; returns it in half bits
+         fn width(v: std.json.Value, seen: *?u32) !void {
+-            switch (v) {
+-                .integer => |i| {
+-                    const w: u32 = @intCast(i);
+-                    if (seen.*) |s| {
+-                        if (s != w) return error.Exlr8MixedWidthsNotSupported;
+-                    } else seen.* = w;
++            const k2: u32 = switch (v) {
++                .integer => |i| @intCast(2 * i),
++                .float => |f| @intFromFloat(@round(2 * f)),
++                .array => |a| {
++                    for (a.items) |x| try width(x, seen);
++                    return;
+                 },
+-                .array => |a| for (a.items) |x| try width(x, seen),
+                 else => return error.BadExlr8Manifest,
+-            }
++            };
++            if (seen.*) |s| {
++                if (s != k2) return error.Exlr8MixedWidthsNotSupported;
++            } else seen.* = k2;
+         }
+     };
+-    var k: ?u32 = null;
+-    try One.width(lv.get("up") orelse return error.BadExlr8Manifest, &k);
+-    try One.width(lv.get("down") orelse return error.BadExlr8Manifest, &k);
+-    var sk: ?u32 = null;
++    var ku: ?u32 = null;
++    var kd: ?u32 = null;
++    try One.width(lv.get("up") orelse return error.BadExlr8Manifest, &ku);
++    try One.width(lv.get("down") orelse return error.BadExlr8Manifest, &kd);
++    var ks: ?u32 = null;
+     const sh = (lv.get("shared") orelse return error.BadExlr8Manifest).object;
+-    try One.width(sh.get("up") orelse return error.BadExlr8Manifest, &sk);
+-    try One.width(sh.get("down") orelse return error.BadExlr8Manifest, &sk);
+-    if (k == null or sk == null or k.? < 2 or k.? > 4 or sk.? < 2 or sk.? > 4) return error.Exlr8WidthNotSupported;
+-    return .{ .k = k.?, .shared_k = sk.? };
++    try One.width(sh.get("up") orelse return error.BadExlr8Manifest, &ks);
++    try One.width(sh.get("down") orelse return error.BadExlr8Manifest, &ks);
++    const ok = struct {
++        fn f(k: ?u32, b: Book) bool {
++            const v = k orelse return false;
++            return if (b == .mul1) (v == 4 or v == 6 or v == 8) else (v == 4 or v == 5 or v == 6 or v == 8);
++        }
++    }.f;
++    if (!ok(ku, book) or !ok(kd, book) or !ok(ks, book)) return error.Exlr8WidthNotSupported;
++    if (book == .mul1 and ku.? != kd.?) return error.Exlr8MixedWidthsNotSupported;
++    return .{ .book = book, .k2u = ku.?, .k2d = kd.?, .k2s = ks.? };
+ }
+ 
+-/// The sizes of one rank's part of a layer.
++/// The sizes of one rank's part of a layer (widths in half bits).
+ pub const Geom = struct {
+-    k: u32,
+-    shared_k: u32,
++    book: Book,
++    k2u: u32,
++    k2d: u32,
++    k2s: u32,
+     hidden: usize,
+     inter: usize,
+     shared_inter: usize,
+@@ -487,6 +630,12 @@ pub const Geom = struct {
+     world: usize,
+     rank: usize,
+ 
++    pub fn of(w: Widths, hidden: usize, inter: usize, shared_inter: usize, experts: usize, world: usize, rank: usize) Geom {
++        return .{ .book = w.book, .k2u = w.k2u, .k2d = w.k2d, .k2s = w.k2s, .hidden = hidden, .inter = inter, .shared_inter = shared_inter, .experts = experts, .world = world, .rank = rank };
++    }
++    pub fn widths(g: Geom) Widths {
++        return .{ .book = g.book, .k2u = g.k2u, .k2d = g.k2d, .k2s = g.k2s };
++    }
+     pub fn mq(g: Geom) usize {
+         return g.inter / g.world;
+     }
+@@ -496,15 +645,18 @@ pub const Geom = struct {
+     pub fn sq(g: Geom) usize {
+         return g.shared_inter / g.world;
+     }
+-    pub fn blockBytes(g: Geom) usize {
+-        return 64 * tileBytes(g.k);
++    pub fn upBlockBytes(g: Geom) usize {
++        return 64 * tileBytes2(g.k2u);
++    }
++    pub fn downBlockBytes(g: Geom) usize {
++        return 64 * tileBytes2(g.k2d);
+     }
+     /// bytes of a rank's part of an expert's up projection (mq rows by hidden columns) and of its down projection
+     pub fn upBytes(g: Geom) usize {
+-        return g.mq() / 128 * (g.hidden / 128) * g.blockBytes();
++        return g.mq() / 128 * (g.hidden / 128) * g.upBlockBytes();
+     }
+     pub fn downBytes(g: Geom) usize {
+-        return g.hq() / 128 * (g.inter / 128) * g.blockBytes();
++        return g.hq() / 128 * (g.inter / 128) * g.downBlockBytes();
+     }
+     pub fn upScales(g: Geom) usize {
+         return g.mq() / 128 * (g.hidden / 128);
+@@ -517,7 +669,7 @@ pub const Geom = struct {
+         return 2 * g.hidden + g.experts * 2 * g.mq();
+     }
+     pub fn sharedBytes(g: Geom) usize {
+-        return 2 * (g.sq() / 128) * halfBytes(g.shared_k, g.hidden);
++        return 2 * (g.sq() / 128) * halfBytes2(g.k2s, g.hidden);
+     }
+     /// fp16: up su_block [hidden / 128], up svh [sq], down suh [sq], down sv_block [hidden / 128]
+     pub fn sharedVecs(g: Geom) usize {
+@@ -527,16 +679,17 @@ pub const Geom = struct {
+ 
+ /// A rank's part of expert e from the expert's whole halves (up_raw, down_raw as stored): the device layout.
+ pub fn buildPart(g: Geom, up_raw: []const u8, down_raw: []const u8, up_out: []u8, down_out: []u8) void {
+-    const hb = halfBytes(g.k, g.hidden);
+-    const bb = g.blockBytes();
++    const hbu = halfBytes2(g.k2u, g.hidden);
++    const hbd = halfBytes2(g.k2d, g.hidden);
++    const bb = g.downBlockBytes();
+     // up: the rank's halves are its row blocks, each already its 64 column blocks in order
+     const h0 = g.rank * g.mq() / 128;
+-    @memcpy(up_out, up_raw[h0 * hb ..][0 .. g.mq() / 128 * hb]);
++    @memcpy(up_out, up_raw[h0 * hbu ..][0 .. g.mq() / 128 * hbu]);
+     // down: row block br (outputs 128 (b0 + br) ..) takes block b0 + br of every half, half by half
+     const b0 = g.rank * g.hq() / 128;
+     const halves = g.inter / 128;
+     for (0..g.hq() / 128) |br| for (0..halves) |h| {
+-        @memcpy(down_out[(br * halves + h) * bb ..][0..bb], down_raw[h * hb + (b0 + br) * bb ..][0..bb]);
++        @memcpy(down_out[(br * halves + h) * bb ..][0..bb], down_raw[h * hbd + (b0 + br) * bb ..][0..bb]);
+     };
+ }
+ 
+@@ -608,7 +761,7 @@ pub const SliceHeader = extern struct {
+     rank: u32,
+     k: u32,
+     shared_k: u32,
+-    codebook: u32 = 1, // mul1 0x83DCD12D, E4M3 rounding
++    codebook: u32 = 1, // Book: 1 mul1 0x83DCD12D (E4M3 rounding), 3 pmul1x-f16
+     experts: u32,
+     hidden: u32,
+     inter: u32,
+@@ -626,10 +779,28 @@ pub const SliceHeader = extern struct {
+     shared_vecs_off: u64,
+     shared_vecs_len: u64,
+     side_sum: u64, // xxh64 of scales, vecs, shared bytes and shared vecs (in that order)
+-    pad: [20]u64 = @splat(0),
++    k2_down: u32 = 0, // version 2: routed down's width in half bits (k = up's, shared_k = shared's, half bits)
++    rsv: u32 = 0,
++    pad: [19]u64 = @splat(0),
++
++    pub fn widths(h: *const SliceHeader) Widths {
++        if (h.version == slice_version_pair) return .{ .book = .pmul1x, .k2u = h.k, .k2d = h.k2_down, .k2s = h.shared_k };
++        return .{ .book = .mul1, .k2u = 2 * h.k, .k2d = 2 * h.k, .k2s = 2 * h.shared_k };
++    }
+ 
+     pub fn geom(h: *const SliceHeader) Geom {
+-        return .{ .k = h.k, .shared_k = h.shared_k, .hidden = h.hidden, .inter = h.inter, .shared_inter = h.shared_inter, .experts = h.experts, .world = h.world, .rank = h.rank };
++        return Geom.of(h.widths(), h.hidden, h.inter, h.shared_inter, h.experts, h.world, h.rank);
++    }
++
++    /// The header's version and codebook are one of the two this engine reads, with widths its kernels have.
++    pub fn known(h: *const SliceHeader) bool {
++        if (h.magic != slice_magic) return false;
++        if (h.version == slice_version and h.codebook == @intFromEnum(Book.mul1)) return h.k >= 2 and h.k <= 4 and h.shared_k >= 2 and h.shared_k <= 4;
++        if (h.version == slice_version_pair and h.codebook == @intFromEnum(Book.pmul1x)) {
++            for ([_]u32{ h.k, h.k2_down, h.shared_k }) |k2| if (k2 != 4 and k2 != 5 and k2 != 6 and k2 != 8) return false;
++            return true;
++        }
++        return false;
+     }
+ };
+ 
+@@ -651,7 +822,8 @@ pub fn sliceLayout(g: Geom, li: usize) SliceHeader {
+             return std.mem.alignForward(u64, x, 4096);
+         }
+     }.f;
+-    var h: SliceHeader = .{ .layer = @intCast(li), .world = @intCast(g.world), .rank = @intCast(g.rank), .k = g.k, .shared_k = g.shared_k, .experts = @intCast(g.experts), .hidden = @intCast(g.hidden), .inter = @intCast(g.inter), .shared_inter = @intCast(g.shared_inter), .words_off = 0, .words_len = 0, .scales_off = 0, .scales_len = 0, .vecs_off = 0, .vecs_len = 0, .sums_off = 0, .sums_len = 0, .shared_off = 0, .shared_len = 0, .shared_vecs_off = 0, .shared_vecs_len = 0, .side_sum = 0 };
++    const pair = g.book == .pmul1x;
++    var h: SliceHeader = .{ .version = if (pair) slice_version_pair else slice_version, .codebook = @intFromEnum(g.book), .k2_down = if (pair) g.k2d else 0, .layer = @intCast(li), .world = @intCast(g.world), .rank = @intCast(g.rank), .k = if (pair) g.k2u else g.k2u / 2, .shared_k = if (pair) g.k2s else g.k2s / 2, .experts = @intCast(g.experts), .hidden = @intCast(g.hidden), .inter = @intCast(g.inter), .shared_inter = @intCast(g.shared_inter), .words_off = 0, .words_len = 0, .scales_off = 0, .scales_len = 0, .vecs_off = 0, .vecs_len = 0, .sums_off = 0, .sums_len = 0, .shared_off = 0, .shared_len = 0, .shared_vecs_off = 0, .shared_vecs_len = 0, .side_sum = 0 };
+     h.words_off = at;
+     h.words_len = g.experts * (g.upBytes() + g.downBytes());
+     at = al(at + h.words_len);
+@@ -703,7 +875,7 @@ fn finishRank(h: *SliceHeader, b: []u8, l: *const Layer) !void {
+     const g = h.geom();
+     buildVecs(g, l, @alignCast(std.mem.bytesAsSlice(u16, b[h.vecs_off..][0..h.vecs_len])));
+     const sh_n = g.sq() / 128;
+-    const shb = sh_n * halfBytes(l.shared_k, l.hidden);
++    const shb = sh_n * halfBytes2(l.w.k2s, l.hidden);
+     try l.sharedRaw(0, g.rank * sh_n, sh_n, b[h.shared_off..][0..shb]);
+     try l.sharedRaw(1, g.rank * sh_n, sh_n, b[h.shared_off + shb ..][0..shb]);
+     buildSharedVecs(g, l, @alignCast(std.mem.bytesAsSlice(u16, b[h.shared_vecs_off..][0..h.shared_vecs_len])));
+@@ -712,7 +884,7 @@ fn finishRank(h: *SliceHeader, b: []u8, l: *const Layer) !void {
+ }
+ 
+ fn allocSlice(gpa: std.mem.Allocator, l: *const Layer, li: usize, world: usize, rank: usize, h: *SliceHeader) ![]align(64) u8 {
+-    const g: Geom = .{ .k = l.k, .shared_k = l.shared_k, .hidden = l.hidden, .inter = l.inter, .shared_inter = l.shared_inter, .experts = l.experts, .world = world, .rank = rank };
++    const g = Geom.of(l.w, l.hidden, l.inter, l.shared_inter, l.experts, world, rank);
+     h.* = sliceLayout(g, li);
+     const b = try gpa.alignedAlloc(u8, .@"64", @intCast(sliceBytes(h)));
+     @memset(b, 0);
+@@ -723,10 +895,9 @@ fn allocSlice(gpa: std.mem.Allocator, l: *const Layer, li: usize, world: usize,
+ /// read once and checked against the index): each buffer is the slice file's bytes.
+ pub fn buildSlices(gpa: std.mem.Allocator, l: *const Layer, li: usize, world: usize, r0: usize, r1: usize) ![][]align(64) u8 {
+     const halves = l.inter / 128;
+-    const hb = halfBytes(l.k, l.hidden);
+-    const up_raw = try gpa.alloc(u8, halves * hb);
++    const up_raw = try gpa.alloc(u8, halves * l.halfLen(0));
+     defer gpa.free(up_raw);
+-    const down_raw = try gpa.alloc(u8, halves * hb);
++    const down_raw = try gpa.alloc(u8, halves * l.halfLen(1));
+     defer gpa.free(down_raw);
+     const bufs = try gpa.alloc([]align(64) u8, r1 - r0);
+     errdefer gpa.free(bufs);
+@@ -762,7 +933,7 @@ pub fn sliceLayer(gpa: std.mem.Allocator, l: *const Layer, li: usize, world: usi
+ pub fn checkSlice(buf: []const u8, li: usize, world: usize, rank: usize) !SliceHeader {
+     if (buf.len < slice_header_bytes) return error.BadExlr8Slice;
+     const h = std.mem.bytesToValue(SliceHeader, buf[0..@sizeOf(SliceHeader)]);
+-    if (h.magic != slice_magic or h.version != slice_version or h.codebook != 1 or buf.len != sliceBytes(&h)) return error.BadExlr8Slice;
++    if (!h.known() or buf.len != sliceBytes(&h)) return error.BadExlr8Slice;
+     if (h.layer != li or h.world != world or h.rank != rank) {
+         std.log.err("exlr8: slice is layer {d} rank {d} of {d}; asked for layer {d} rank {d} of {d}", .{ h.layer, h.rank, h.world, li, rank, world });
+         return error.Exlr8SliceMismatch;
+@@ -809,13 +980,25 @@ fn writeAtomic(gpa: std.mem.Allocator, dir: []const u8, name: []const u8, bytes:
+     if (std.c.rename(tmp.ptr, dst.ptr) != 0) return error.CannotWrite;
+ }
+ 
++/// ERGO_X8_FETCH_DIR with "%W" and "%R" replaced by the world size and the rank (several worlds or ranks in one
++/// process, e.g. `check`'s in-process ranks: DIR/w%W/r%R), then "/" and the slice's name.
++fn fetchLine(gpa: std.mem.Allocator, cmd: []const u8, fdir: []const u8, name: []const u8, world: usize, rank: usize) ![:0]u8 {
++    var wb: [16]u8 = undefined;
++    var rb: [16]u8 = undefined;
++    const a = try std.mem.replaceOwned(u8, gpa, fdir, "%W", try std.fmt.bufPrint(&wb, "{d}", .{world}));
++    defer gpa.free(a);
++    const b = try std.mem.replaceOwned(u8, gpa, a, "%R", try std.fmt.bufPrint(&rb, "{d}", .{rank}));
++    defer gpa.free(b);
++    return std.fmt.allocPrintSentinel(gpa, "{s} {s}/{s}", .{ cmd, b, name }, 0);
++}
++
+ extern "c" fn popen(cmd: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
+ extern "c" fn pclose(f: *anyopaque) c_int;
+ extern "c" fn fread(ptr: [*]u8, size: usize, n: usize, f: *anyopaque) usize;
+ 
+ /// A rank's slice of layer li, checked: from `dir` (or ERGO_MOE_DIR2) when the file is there, else through
+ /// ERGO_X8_FETCH (a command that writes the file named by its last argument to stdout, e.g.
+-/// "ssh -o BatchMode=yes USER@HOST cat"; the remote path is ERGO_X8_FETCH_DIR/moe_LNN.x8s).
++/// "ssh -o BatchMode=yes user@storage-host cat"; the remote path is ERGO_X8_FETCH_DIR/moe_LNN.x8s).
+ pub fn readSlice(gpa: std.mem.Allocator, dir: []const u8, li: usize, world: usize, rank: usize) ![]align(64) u8 {
+     var nb: [32]u8 = undefined;
+     const name = try sliceName(&nb, li);
+@@ -833,7 +1016,7 @@ pub fn readSlice(gpa: std.mem.Allocator, dir: []const u8, li: usize, world: usiz
+             return error.FileNotFound;
+         };
+         const fdir = if (std.c.getenv("ERGO_X8_FETCH_DIR")) |p| std.mem.span(p) else dir;
+-        const line = try std.fmt.allocPrintSentinel(gpa, "{s} {s}/{s}", .{ std.mem.span(cmd), fdir, name }, 0);
++        const line = try fetchLine(gpa, std.mem.span(cmd), fdir, name, world, rank);
+         defer gpa.free(line);
+         const p = popen(line.ptr, "r") orelse return error.Exlr8FetchFailed;
+         var list: std.ArrayList(u8) = .empty;
+@@ -893,7 +1076,7 @@ pub const SliceReader = struct {
+                 return error.FileNotFound;
+             };
+             const fdir = if (std.c.getenv("ERGO_X8_FETCH_DIR")) |p| std.mem.span(p) else dir;
+-            r.line = try std.fmt.allocPrintSentinel(gpa, "{s} {s}/{s}", .{ std.mem.span(cmd), fdir, name }, 0);
++            r.line = try fetchLine(gpa, std.mem.span(cmd), fdir, name, world, rank);
+             r.pipe = popen(r.line.?.ptr, "r") orelse return error.Exlr8FetchFailed;
+         }
+         errdefer r.close() catch {};
+@@ -901,7 +1084,7 @@ pub const SliceReader = struct {
+         try r.read(&hb);
+         r.hdr = std.mem.bytesToValue(SliceHeader, hb[0..@sizeOf(SliceHeader)]);
+         const h = &r.hdr;
+-        if (h.magic != slice_magic or h.version != slice_version or h.codebook != 1) return error.BadExlr8Slice;
++        if (!h.known()) return error.BadExlr8Slice;
+         if (r.fd) |f| if (f.size != sliceBytes(h)) return error.BadExlr8Slice;
+         if (h.layer != li or h.world != world or h.rank != rank) {
+             std.log.err("exlr8: {s} is layer {d} rank {d} of {d}; asked for layer {d} rank {d} of {d}", .{ name, h.layer, h.rank, h.world, li, rank, world });
+@@ -970,7 +1153,8 @@ fn f2bf(x: f32) u16 {
+ }
+ 
+ const SharedJob = struct {
+-    k: u32,
++    book: Book,
++    k2: u32,
+     hidden: usize,
+     sq: usize,
+     proj: usize,
+@@ -984,11 +1168,11 @@ const SharedJob = struct {
+         var blk: [128 * 128]f64 = undefined;
+         var t: [16][16]f32 = undefined;
+         const nb = j.hidden / 128;
+-        const tb = tileBytes(j.k);
++        const tb = tileBytes2(j.k2);
+         for (0..nb) |b| {
+             // the half's 128 x 128 block b: up (inputs 128 b .., the half's outputs); down (the half's inputs, outputs 128 b ..)
+             for (0..8) |ti| for (0..8) |to| {
+-                decodeTile(j.k, j.raw[(64 * b + 8 * ti + to) * tb ..][0..tb], &t);
++                decodeTileBook(j.book, j.k2, j.raw[(64 * b + 8 * ti + to) * tb ..][0..tb], &t);
+                 for (0..16) |r| for (0..16) |c| {
+                     blk[(16 * ti + r) * 128 + 16 * to + c] = t[r][c];
+                 };
+@@ -1018,7 +1202,7 @@ pub fn sharedEffective(gpa: std.mem.Allocator, g: Geom, raw: []const u8, vecs: [
+     const sq = g.sq();
+     const nbh = H / 128;
+     const n = sq / 128;
+-    const hb = halfBytes(g.shared_k, H);
++    const hb = halfBytes2(g.k2s, H);
+     if (raw.len != 2 * n * hb or vecs.len != g.sharedVecs()) return error.BadExlr8Shared;
+     const up = try gpa.alloc(u16, sq * H);
+     errdefer gpa.free(up);
+@@ -1044,7 +1228,8 @@ pub fn sharedEffective(gpa: std.mem.Allocator, g: Geom, raw: []const u8, vecs: [
+     defer gpa.free(jobs);
+     for (0..2) |p| for (0..n) |h| {
+         jobs[p * n + h] = .{
+-            .k = g.shared_k,
++            .book = g.book,
++            .k2 = g.k2s,
+             .hidden = H,
+             .sq = sq,
+             .proj = p,
+diff --git a/zig/src/families/ergo/files.zig b/zig/src/families/ergo/files.zig
+index 0e4a713f7..d043f05d3 100644
+--- a/zig/src/families/ergo/files.zig
++++ b/zig/src/families/ergo/files.zig
+@@ -52,28 +52,30 @@ comptime {
+     std.debug.assert(@sizeOf(TfpMeta) == 128);
+ }
+ 
++/// A file to read: local (pread), or, for the release's `dense/` files when ERGO_DENSE_REMOTE is set and the file is
++/// not on this machine, remote: one process-wide connection to a range server (ERGO_DENSE_REMOTE = a command whose
++/// stdin/stdout speak tools/ergo-exlr8/rangeserve.py, e.g. "ssh -o BatchMode=yes user@storage-host python3 -u
++/// /path/rangeserve.py ROOT"); the name is sent relative to the server's ROOT. For K2.5, whose dense side is its own, the dense/ folder
++/// can stay on a storage machine when a node's disk has no room for it.
+ pub const Fd = struct {
+     fd: c_int,
+     size: u64,
++    remote: ?u32 = null, // index into Remote.names
+ 
+     pub fn open(gpa: std.mem.Allocator, dir: []const u8, name: []const u8) !Fd {
+-        const path = try std.fs.path.joinZ(gpa, &.{ dir, name });
+-        defer gpa.free(path);
+-        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY });
+-        if (fd < 0) {
+-            std.log.err("ergo: cannot open {s}", .{path});
+-            return error.FileNotFound;
+-        }
+-        const end = std.c.lseek(fd, 0, std.c.SEEK.END);
+-        if (end < 0) return error.SeekFailed;
+-        return .{ .fd = fd, .size = @intCast(end) };
++        if (openQuiet(gpa, dir, name)) |f| return f;
++        std.log.err("ergo: cannot open {s}/{s}", .{ dir, name });
++        return error.FileNotFound;
+     }
+ 
+     pub fn openQuiet(gpa: std.mem.Allocator, dir: []const u8, name: []const u8) ?Fd {
+         const path = std.fs.path.joinZ(gpa, &.{ dir, name }) catch return null;
+         defer gpa.free(path);
+         const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY });
+-        if (fd < 0) return null;
++        if (fd < 0) {
++            if (std.mem.startsWith(u8, name, "dense/") and std.c.getenv("ERGO_DENSE_REMOTE") != null) return Remote.open(name) catch null;
++            return null;
++        }
+         const end = std.c.lseek(fd, 0, std.c.SEEK.END);
+         if (end < 0) {
+             _ = std.c.close(fd);
+@@ -83,10 +85,12 @@ pub const Fd = struct {
+     }
+ 
+     pub fn close(f: Fd) void {
++        if (f.remote != null) return;
+         _ = std.c.close(f.fd);
+     }
+ 
+     pub fn read(f: Fd, off: u64, dst: []u8) !void {
++        if (f.remote) |id| return Remote.read(id, off, dst);
+         var done: usize = 0;
+         while (done < dst.len) {
+             const want = @min(dst.len - done, 64 << 20);
+@@ -97,6 +101,107 @@ pub const Fd = struct {
+     }
+ };
+ 
++/// The range server connection (see Fd). Requests: "S name\n" -> i64 size (-1: missing); "R id off len\n" -> len
++/// bytes. One request at a time (a mutex), any thread.
++const Remote = struct {
++    var lk = std.atomic.Value(u32).init(0);
++    const mu = struct {
++        fn lock() void {
++            while (lk.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
++        }
++        fn unlock() void {
++            lk.store(0, .release);
++        }
++    };
++    var started = false;
++    var to_srv: c_int = -1;
++    var from_srv: c_int = -1;
++    var names: [256][160]u8 = undefined;
++    var n_names: u32 = 0;
++
++    extern "c" fn pipe(fds: *[2]c_int) c_int;
++    extern "c" fn fork() c_int;
++    extern "c" fn dup2(a: c_int, b: c_int) c_int;
++    extern "c" fn execl(path: [*:0]const u8, arg0: [*:0]const u8, ...) c_int;
++    extern "c" fn _exit(code: c_int) noreturn;
++
++    fn start() !void {
++        if (started) return;
++        const cmd = std.c.getenv("ERGO_DENSE_REMOTE") orelse return error.NoRemote;
++        var a: [2]c_int = undefined;
++        var b: [2]c_int = undefined;
++        if (pipe(&a) != 0 or pipe(&b) != 0) return error.PipeFailed;
++        const pid = fork();
++        if (pid < 0) return error.ForkFailed;
++        if (pid == 0) {
++            _ = dup2(a[0], 0);
++            _ = dup2(b[1], 1);
++            _ = std.c.close(a[1]);
++            _ = std.c.close(b[0]);
++            _ = execl("/bin/sh", "sh", "-c", cmd, @as(?[*:0]const u8, null));
++            _exit(127);
++        }
++        _ = std.c.close(a[0]);
++        _ = std.c.close(b[1]);
++        to_srv = a[1];
++        from_srv = b[0];
++        started = true;
++    }
++
++    fn writeAll(bytes: []const u8) !void {
++        var done: usize = 0;
++        while (done < bytes.len) {
++            const n = std.c.write(to_srv, bytes.ptr + done, bytes.len - done);
++            if (n <= 0) return error.RemoteWrite;
++            done += @intCast(n);
++        }
++    }
++
++    fn readAll(dst: []u8) !void {
++        var done: usize = 0;
++        while (done < dst.len) {
++            const n = std.c.read(from_srv, dst.ptr + done, dst.len - done);
++            if (n <= 0) return error.RemoteRead;
++            done += @intCast(n);
++        }
++    }
++
++    fn open(name: []const u8) !Fd {
++        mu.lock();
++        defer mu.unlock();
++        try start();
++        if (n_names >= names.len or name.len >= names[0].len) return error.RemoteTooMany;
++        var buf: [200]u8 = undefined;
++        try writeAll(try std.fmt.bufPrint(&buf, "S {s}\n", .{name}));
++        var sz: [8]u8 = undefined;
++        try readAll(&sz);
++        const size = std.mem.readInt(i64, &sz, .little);
++        if (size < 0) return error.FileNotFound;
++        const id = n_names;
++        @memset(&names[id], 0);
++        @memcpy(names[id][0..name.len], name);
++        n_names += 1;
++        return .{ .fd = -1, .size = @intCast(size), .remote = id };
++    }
++
++    fn read(id: u32, off: u64, dst: []u8) !void {
++        mu.lock();
++        defer mu.unlock();
++        const name = std.mem.sliceTo(&names[id], 0);
++        var done: usize = 0;
++        while (done < dst.len) {
++            const want = @min(dst.len - done, 64 << 20);
++            var buf: [256]u8 = undefined;
++            try writeAll(try std.fmt.bufPrint(&buf, "R {s} {d} {d}\n", .{ name, off + done, want }));
++            var st: [8]u8 = undefined;
++            try readAll(&st);
++            if (std.mem.readInt(i64, &st, .little) != @as(i64, @intCast(want))) return error.ShortRead;
++            try readAll(dst[done..][0..want]);
++            done += want;
++        }
++    }
++};
++
+ pub const Entry = struct { file: usize, begin: u64, end: u64, shape: [4]u64, rank: usize, f32_dtype: bool };
+ 
+ /// The non-MoE tensors of a folder: name -> file and byte range.
+@@ -216,7 +321,7 @@ pub const Store = struct {
+     /// them skip the disk or the network), in 8 MiB pieces through `buf`.
+     pub fn warm(s: *const Store, e: Entry, off: u64, len: u64, buf: []u8) !void {
+         const f = s.files.items[e.file];
+-        _ = posix_fadvise(f.fd, @intCast(e.begin + off), @intCast(len), 3);
++        if (f.remote == null) _ = posix_fadvise(f.fd, @intCast(e.begin + off), @intCast(len), 3);
+         var done: u64 = 0;
+         while (done < len) {
+             const n: usize = @intCast(@min(len - done, buf.len));
+@@ -227,7 +332,9 @@ pub const Store = struct {
+ 
+     /// Lets the kernel drop what these files left in the page cache (a loaded rank needs the memory itself).
+     pub fn dropCache(s: *const Store) void {
+-        for (s.files.items) |f| _ = posix_fadvise(f.fd, 0, 0, 4);
++        for (s.files.items) |f| if (f.remote == null) {
++            _ = posix_fadvise(f.fd, 0, 0, 4);
++        };
+     }
+ 
+     /// Rows [row0, row0 + rows) of a bf16 matrix stored `cols` wide.
+diff --git a/zig/src/families/ergo/ref.zig b/zig/src/families/ergo/ref.zig
+index 734ba9528..2c2db21e6 100644
+--- a/zig/src/families/ergo/ref.zig
++++ b/zig/src/families/ergo/ref.zig
+@@ -325,12 +325,12 @@ fn phaseBImpl(ctx: *Ctx, row: usize) !void {
+         for (0..topk) |k| {
+             const e = ids[k];
+             const o = exlr8.offsets(g, e);
+-            try exlr8.matvecRef(gpa, hdr.k, words[o.up_word * 4 ..][0..g.upBytes()], xsc[o.up_sc..][0..g.upScales()], mi, H, vecs[o.up_su..][0..H], vecs[o.up_sv..][0..mi], x, y64[0..mi]);
++            try exlr8.matvecRef(gpa, g.book, g.k2u, words[o.up_word * 4 ..][0..g.upBytes()], xsc[o.up_sc..][0..g.upScales()], mi, H, vecs[o.up_su..][0..H], vecs[o.up_sv..][0..mi], x, y64[0..mi]);
+             for (0..mi) |i| {
+                 const r = @max(bfr(@floatCast(y64[i])), 0.0);
+                 act[i] = bfr(r * r);
+             }
+-            try exlr8.matvecRef(gpa, hdr.k, words[o.down_word * 4 ..][0..g.downBytes()], xsc[o.down_sc..][0..g.downScales()], H, mi, vecs[o.down_su..][0..mi], vecs[o.down_sv..][0..H], act, y64);
++            try exlr8.matvecRef(gpa, g.book, g.k2d, words[o.down_word * 4 ..][0..g.downBytes()], xsc[o.down_sc..][0..g.downScales()], H, mi, vecs[o.down_su..][0..mi], vecs[o.down_sv..][0..H], act, y64);
+             for (0..H) |i| y[i] = bfr(@floatCast(y64[i]));
+             const inv = invRms(y, c.eps);
+             const en = w.exp_norm.?[@as(usize, e) * H ..][0..H];
+@@ -412,12 +412,13 @@ fn loadLayer(gpa: std.mem.Allocator, io: std.Io, store: *const files.Store, dir:
+         w.shared_norm = try store.readF32(gpa, try store.layerEntry(li, "feed_forward.shared_expert_output_norm.scale"));
+         if (std.c.getenv("ERGO_X8_SRC")) |src| {
+             const src_dir = std.mem.span(src);
+-            const shared_dir = std.mem.span(std.c.getenv("ERGO_X8_SHARED") orelse return error.Exlr8NoSharedTensors);
++            // mul1: the fetched shared tensors' folder; pmul1x: the release holds them (ERGO_X8_SHARED unused)
++            const shared_dir: []const u8 = if (std.c.getenv("ERGO_X8_SHARED")) |p| std.mem.span(p) else src_dir;
+             const mname = if (std.c.getenv("ERGO_X8_MANIFEST")) |p| std.mem.span(p) else "k2";
+             const mpath = try std.fmt.allocPrint(gpa, "{s}/manifests/exlr8-manifest-{s}.json", .{ src_dir, mname });
+             defer gpa.free(mpath);
+             const wd = try exlr8.manifestWidths(gpa, io, mpath, li);
+-            var l = try exlr8.Layer.open(gpa, src_dir, shared_dir, li, wd.k, wd.shared_k, c.hidden, c.moe_inter, c.shared_inter, c.experts);
++            var l = try exlr8.Layer.open(gpa, src_dir, shared_dir, li, wd, c.hidden, c.moe_inter, c.shared_inter, c.experts);
+             defer l.close();
+             const bufs = try exlr8.buildSlices(gpa, &l, li, 1, 0, 1);
+             defer gpa.free(bufs);
+@@ -428,6 +429,16 @@ fn loadLayer(gpa: std.mem.Allocator, io: std.Io, store: *const files.Store, dir:
+             const sh = try exlr8.sharedEffective(gpa, hdr.geom(), bufs[0][hdr.shared_off..][0..hdr.shared_len], shv, vecs[0..c.hidden], vecs[c.hidden .. 2 * c.hidden]);
+             w.x8_shared_up = sh.up;
+             w.x8_shared_down = sh.down;
++        } else if (std.c.getenv("ERGO_X8") != null) {
++            // exlr8 from a one-rank slice (moe_LNN.x8s of world 1, local or through ERGO_X8_FETCH): the reference
++            // without the release on this machine
++            w.x8 = try exlr8.readSlice(gpa, dir, li, 1, 0);
++            const hdr = std.mem.bytesToValue(exlr8.SliceHeader, w.x8.?[0..@sizeOf(exlr8.SliceHeader)]);
++            const vecs: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, w.x8.?[hdr.vecs_off..][0..hdr.vecs_len]));
++            const shv: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, w.x8.?[hdr.shared_vecs_off..][0..hdr.shared_vecs_len]));
++            const sh = try exlr8.sharedEffective(gpa, hdr.geom(), w.x8.?[hdr.shared_off..][0..hdr.shared_len], shv, vecs[0..c.hidden], vecs[c.hidden .. 2 * c.hidden]);
++            w.x8_shared_up = sh.up;
++            w.x8_shared_down = sh.down;
+         } else {
+             w.shared_up = try store.readBf16(gpa, try store.layerEntry(li, "feed_forward.shared_up_proj"));
+             w.shared_down = try store.readBf16(gpa, try store.layerEntry(li, "feed_forward.shared_down_proj"));
+diff --git a/zig/tests/cuda/ergo_x8_tools.zig b/zig/tests/cuda/ergo_x8_tools.zig
+index 789145265..2a32fb458 100644
+--- a/zig/tests/cuda/ergo_x8_tools.zig
++++ b/zig/tests/cuda/ergo_x8_tools.zig
+@@ -53,11 +53,10 @@ fn mkdirs(gpa: std.mem.Allocator, path: []const u8) !void {
+     _ = std.c.mkdir(z.ptr, 0o755);
+ }
+ 
+-fn widths(gpa: std.mem.Allocator, io: std.Io, src: []const u8, manifest: []const u8, li: usize) !struct { k: u32, shared_k: u32 } {
++fn widths(gpa: std.mem.Allocator, io: std.Io, src: []const u8, manifest: []const u8, li: usize) !x8.Widths {
+     const mpath = try std.fmt.allocPrint(gpa, "{s}/manifests/exlr8-manifest-{s}.json", .{ src, manifest });
+     defer gpa.free(mpath);
+-    const w = try x8.manifestWidths(gpa, io, mpath, li);
+-    return .{ .k = w.k, .shared_k = w.shared_k };
++    return x8.manifestWidths(gpa, io, mpath, li);
+ }
+ 
+ /// ERGO_X8_MANIFEST (k2, k3, k4: the release's manifests/exlr8-manifest-NAME.json), default k2
+@@ -95,7 +94,7 @@ pub fn slice(gpa: std.mem.Allocator, io: std.Io, args: anytype) !u8 {
+         const w = try widths(gpa, io, src, manifest, li);
+         var done = true;
+         for (0..world) |r| {
+-            const g: x8.Geom = .{ .k = w.k, .shared_k = w.shared_k, .hidden = H, .inter = INTER, .shared_inter = SHARED, .experts = EXPERTS, .world = world, .rank = r };
++            const g: x8.Geom = x8.Geom.of(w, H, INTER, SHARED, EXPERTS, world, r);
+             const h = x8.sliceLayout(g, li);
+             var nb: [32]u8 = undefined;
+             const f = ergo.files.Fd.openQuiet(gpa, dirs[r], try x8.sliceName(&nb, li));
+@@ -109,10 +108,10 @@ pub fn slice(gpa: std.mem.Allocator, io: std.Io, args: anytype) !u8 {
+             continue;
+         }
+         const t0 = ctime(null);
+-        var l = try x8.Layer.open(gpa, src, shared, li, w.k, w.shared_k, H, INTER, SHARED, EXPERTS);
++        var l = try x8.Layer.open(gpa, src, shared, li, w, H, INTER, SHARED, EXPERTS);
+         defer l.close();
+         try x8.sliceLayer(gpa, &l, li, world, dirs);
+-        std.debug.print("L{d:0>2} sliced (K{d} routed, K{d} shared) for {d} ranks in {d} s\n", .{ li, w.k, w.shared_k, world, ctime(null) - t0 });
++        std.debug.print("L{d:0>2} sliced ({s}, half bits up {d} down {d} shared {d}) for {d} ranks in {d} s\n", .{ li, @tagName(w.book), w.k2u, w.k2d, w.k2s, world, ctime(null) - t0 });
+     }
+     std.debug.print("DONE x8slice layers {d}..{d}\n", .{ first, last });
+     return 0;
+@@ -120,15 +119,15 @@ pub fn slice(gpa: std.mem.Allocator, io: std.Io, args: anytype) !u8 {
+ 
+ /// W (in, out) of one half as stored, by the reference's steps: tiles placed by their stored order, then
+ /// diag(su) Hb T Hb diag(sv) / 128 (fp64). up: (hidden, 128), down: (128, hidden).
+-fn halfW(gpa: std.mem.Allocator, k: u32, raw: []const u8, is_up: bool, su: []const f64, sv: []const f64) ![]f64 {
++fn halfW(gpa: std.mem.Allocator, book: x8.Book, k2: u32, raw: []const u8, is_up: bool, su: []const f64, sv: []const f64) ![]f64 {
+     const rows: usize = if (is_up) H else 128;
+     const cols: usize = if (is_up) 128 else H;
+     const w = try gpa.alloc(f64, rows * cols);
+     var t: [16][16]f32 = undefined;
+-    const tb = x8.tileBytes(k);
++    const tb = x8.tileBytes2(k2);
+     for (0..rows / 16) |tr| for (0..cols / 16) |tc| {
+         const index = if (is_up) 8 * tr + tc else 64 * (tc / 8) + 8 * tr + tc % 8;
+-        x8.decodeTile(k, raw[index * tb ..][0..tb], &t);
++        x8.decodeTileBook(book, k2, raw[index * tb ..][0..tb], &t);
+         for (0..16) |r| for (0..16) |c| {
+             w[(16 * tr + r) * cols + 16 * tc + c] = t[r][c];
+         };
+@@ -175,16 +174,17 @@ pub fn cpuTest(gpa: std.mem.Allocator, io: std.Io, args: anytype) !u8 {
+     const shared = args[3];
+     const li = try std.fmt.parseInt(usize, args[4], 10);
+     const w = try widths(gpa, io, src, manifestName(), li);
+-    var l = try x8.Layer.open(gpa, src, shared, li, w.k, w.shared_k, H, INTER, SHARED, EXPERTS);
++    var l = try x8.Layer.open(gpa, src, shared, li, w, H, INTER, SHARED, EXPERTS);
+     defer l.close();
+     var failures: u32 = 0;
+     const halves = INTER / 128;
+-    const hb = x8.halfBytes(w.k, H);
+-    const up_raw = try gpa.alloc(u8, halves * hb);
++    const hbu = l.halfLen(0);
++    const hbd = l.halfLen(1);
++    const up_raw = try gpa.alloc(u8, halves * hbu);
+     defer gpa.free(up_raw);
+-    const down_raw = try gpa.alloc(u8, halves * hb);
++    const down_raw = try gpa.alloc(u8, halves * hbd);
+     defer gpa.free(down_raw);
+-    const g1: x8.Geom = .{ .k = w.k, .shared_k = w.shared_k, .hidden = H, .inter = INTER, .shared_inter = SHARED, .experts = EXPERTS, .world = 1, .rank = 0 };
++    const g1: x8.Geom = x8.Geom.of(w, H, INTER, SHARED, EXPERTS, 1, 0);
+     const up_part = try gpa.alloc(u8, g1.upBytes());
+     defer gpa.free(up_part);
+     const down_part = try gpa.alloc(u8, g1.downBytes());
+@@ -220,12 +220,12 @@ pub fn cpuTest(gpa: std.mem.Allocator, io: std.Io, args: anytype) !u8 {
+         x8.buildScales(g1, &l, e, up_sc, down_sc);
+         const o = x8.offsets(g1, e);
+         // the device layout's fp64 matvec
+-        try x8.matvecRef(gpa, w.k, up_part, up_sc, INTER, H, vecs[o.up_su..][0..H], vecs[o.up_sv..][0..INTER], x, y_up);
++        try x8.matvecRef(gpa, w.book, w.k2u, up_part, up_sc, INTER, H, vecs[o.up_su..][0..H], vecs[o.up_sv..][0..INTER], x, y_up);
+         for (act, y_up) |*a, v| {
+             const r = @max(bfr(@floatCast(v)), 0.0);
+             a.* = bfr(r * r);
+         }
+-        try x8.matvecRef(gpa, w.k, down_part, down_sc, H, INTER, vecs[o.down_su..][0..INTER], vecs[o.down_sv..][0..H], act, y_dn);
++        try x8.matvecRef(gpa, w.book, w.k2d, down_part, down_sc, H, INTER, vecs[o.down_su..][0..INTER], vecs[o.down_sv..][0..H], act, y_dn);
+         // the halves as stored, through W: up su = signs.in x su_block, sv = svh; down su = suh, sv = signs.out x sv_block
+         for (0..H) |i| {
+             su[i] = @as(f64, @floatFromInt(l.signs_in[i])) * half(l.up_su_block[e * (H / 128) + i / 128]);
+@@ -239,14 +239,14 @@ pub fn cpuTest(gpa: std.mem.Allocator, io: std.Io, args: anytype) !u8 {
+                 svh[i] = half(l.up_svh[e * INTER + 128 * h + i]);
+                 suh[i] = half(l.down_suh[e * INTER + 128 * h + i]);
+             }
+-            const wu = try halfW(gpa, w.k, up_raw[h * hb ..][0..hb], true, su, &svh);
++            const wu = try halfW(gpa, w.book, w.k2u, up_raw[h * hbu ..][0..hbu], true, su, &svh);
+             defer gpa.free(wu);
+             for (0..128) |c| {
+                 var s: f64 = 0;
+                 for (0..H) |i| s += wu[i * 128 + c] * x[i];
+                 y_up_ref[128 * h + c] = s;
+             }
+-            const wd = try halfW(gpa, w.k, down_raw[h * hb ..][0..hb], false, &suh, sv);
++            const wd = try halfW(gpa, w.book, w.k2d, down_raw[h * hbd ..][0..hbd], false, &suh, sv);
+             defer gpa.free(wd);
+             for (0..128) |i| {
+                 const a: f64 = act[128 * h + i];
+@@ -270,7 +270,7 @@ pub fn cpuTest(gpa: std.mem.Allocator, io: std.Io, args: anytype) !u8 {
+         // the ranks' parts are the whole part's row blocks
+         var parts_ok = true;
+         for ([_]usize{ 2, 4 }) |world| for (0..world) |r| {
+-            const g: x8.Geom = .{ .k = w.k, .shared_k = w.shared_k, .hidden = H, .inter = INTER, .shared_inter = SHARED, .experts = EXPERTS, .world = world, .rank = r };
++            const g: x8.Geom = x8.Geom.of(w, H, INTER, SHARED, EXPERTS, world, r);
+             const pu = try gpa.alloc(u8, g.upBytes());
+             defer gpa.free(pu);
+             const pd = try gpa.alloc(u8, g.downBytes());
+@@ -284,13 +284,13 @@ pub fn cpuTest(gpa: std.mem.Allocator, io: std.Io, args: anytype) !u8 {
+     }
+     // the shared expert: one rank's effective matrices against rank 2 of 4 (the same decode, cut)
+     {
+-        const g4: x8.Geom = .{ .k = w.k, .shared_k = w.shared_k, .hidden = H, .inter = INTER, .shared_inter = SHARED, .experts = EXPERTS, .world = 4, .rank = 2 };
++        const g4: x8.Geom = x8.Geom.of(w, H, INTER, SHARED, EXPERTS, 4, 2);
+         const v4 = try gpa.alloc(u16, g4.vecs());
+         defer gpa.free(v4);
+         x8.buildVecs(g4, &l, v4);
+         var effs: [2]struct { up: []u16, down: []u16 } = undefined;
+         for ([_]x8.Geom{ g1, g4 }, 0..) |g, i| {
+-            const shb = (g.sq() / 128) * x8.halfBytes(w.shared_k, H);
++            const shb = (g.sq() / 128) * x8.halfBytes2(w.k2s, H);
+             const raw = try gpa.alloc(u8, 2 * shb);
+             defer gpa.free(raw);
+             try l.sharedRaw(0, g.rank * g.sq() / 128, g.sq() / 128, raw[0..shb]);
+@@ -313,13 +313,13 @@ pub fn cpuTest(gpa: std.mem.Allocator, io: std.Io, args: anytype) !u8 {
+         // a row of the shared up projection against the halves as stored (its bf16 rounding the only difference)
+         const c0: usize = 2 * sq + 5;
+         const h = c0 / 128;
+-        const raw = try gpa.alloc(u8, x8.halfBytes(w.shared_k, H));
++        const raw = try gpa.alloc(u8, x8.halfBytes2(w.k2s, H));
+         defer gpa.free(raw);
+         try l.sharedRaw(0, h, 1, raw);
+         for (0..H) |i| su[i] = @as(f64, @floatFromInt(l.signs_in[i])) * half(l.sh_up_su_block[i / 128]);
+         var svh: [128]f64 = undefined;
+         for (0..128) |i| svh[i] = half(l.sh_up_svh[128 * h + i]);
+-        const wu = try halfW(gpa, w.shared_k, raw, true, su, &svh);
++        const wu = try halfW(gpa, w.book, w.k2s, raw, true, su, &svh);
+         defer gpa.free(wu);
+         var num: f64 = 0;
+         var den: f64 = 0;
+@@ -332,7 +332,7 @@ pub fn cpuTest(gpa: std.mem.Allocator, io: std.Io, args: anytype) !u8 {
+         const rel = @sqrt(num / den);
+         ok = ok and rel < 4e-3;
+         if (!ok) failures += 1;
+-        std.debug.print("{s} shared expert (K{d}): rank 2 of 4 equals the whole one's channels; channel {d} against the halves as stored rel {e:.3} (bf16 rounding)\n", .{ if (ok) "PASS" else "FAIL", w.shared_k, c0, rel });
++        std.debug.print("{s} shared expert (half bits {d}): rank 2 of 4 equals the whole one's channels; channel {d} against the halves as stored rel {e:.3} (bf16 rounding)\n", .{ if (ok) "PASS" else "FAIL", w.k2s, c0, rel });
+     }
+     std.debug.print("SUMMARY x8test layer {d}: {d} failed\n", .{ li, failures });
+     return if (failures == 0) 0 else 1;
+@@ -362,48 +362,48 @@ fn writeFile(gpa: std.mem.Allocator, path: []const u8, bytes: []const u8) !void
+ /// whole experts, split-K 1, 2, 4) against the fp64 reference on the release's own halves (ERGO_X8_SRC).
+ pub fn expertChecks(gpa: std.mem.Allocator, io: std.Io, e: *ergo.Engine, m: *const ergo.Moe, ids: []const u32, x: []const f32) !u32 {
+     var failures: u32 = 0;
+-    const src = std.mem.span(std.c.getenv("ERGO_X8_SRC") orelse return error.Exlr8ChecksNeedSource);
++    const src = std.mem.span(std.c.getenv("ERGO_X8_SRC") orelse return expertChecksSlice(gpa, e, m, ids, x));
+     const shared = std.mem.span(std.c.getenv("ERGO_X8_SHARED") orelse return error.Exlr8NoSharedTensors);
+     const w = try widths(gpa, io, src, manifestName(), 1);
+-    var l = try x8.Layer.open(gpa, src, shared, 1, w.k, w.shared_k, H, INTER, SHARED, EXPERTS);
++    var l = try x8.Layer.open(gpa, src, shared, 1, w, H, INTER, SHARED, EXPERTS);
+     defer l.close();
+     const halves = INTER / 128;
+-    const hb = x8.halfBytes(w.k, H);
+-    const up_raw = try gpa.alloc(u8, halves * hb);
++    const up_raw = try gpa.alloc(u8, halves * l.halfLen(0));
+     defer gpa.free(up_raw);
+-    const down_raw = try gpa.alloc(u8, halves * hb);
++    const down_raw = try gpa.alloc(u8, halves * l.halfLen(1));
+     defer gpa.free(down_raw);
+     // 1. the tile decode, bit for bit, at the routed and the shared width
+     {
+         try l.expertRaw(ids[0], 0, up_raw);
+-        const sraw = try gpa.alloc(u8, x8.halfBytes(w.shared_k, H));
++        try l.expertRaw(ids[0], 1, down_raw);
++        const sraw = try gpa.alloc(u8, x8.halfBytes2(w.k2s, H));
+         defer gpa.free(sraw);
+         try l.sharedRaw(0, 0, 1, sraw);
+         var same = true;
+         var out_d = try cuda.DeviceBuffer.alloc(e.d, 256 * 4);
+         defer out_d.free();
+-        for ([_]struct { k: u32, raw: []const u8 }{ .{ .k = w.k, .raw = up_raw }, .{ .k = w.shared_k, .raw = sraw } }) |cs| for ([_]usize{ 0, 1, 777, 4095 }) |ti| {
+-            const tb = x8.tileBytes(cs.k);
++        for ([_]struct { k2: u32, raw: []const u8 }{ .{ .k2 = w.k2u, .raw = up_raw }, .{ .k2 = w.k2d, .raw = down_raw }, .{ .k2 = w.k2s, .raw = sraw } }) |cs| for ([_]usize{ 0, 1, 777, 4095 }) |ti| {
++            const tb = x8.tileBytes2(cs.k2);
+             var tile_d = try cuda.DeviceBuffer.fromHost(e.d, cs.raw[ti * tb ..][0..tb]);
+             defer tile_d.free();
+             var a: cuda.launch.Args = .{};
+             a.add(tile_d.ptr);
+             a.add(e.lut.?.ptr);
+-            a.add(cs.k);
++            a.add(if (w.book == .mul1) cs.k2 / 2 else cs.k2);
+             a.add(out_d.ptr);
+-            try cuda.launch.launch(e.k.x8_tile_check, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, e.stream, &a);
++            try cuda.launch.launch(if (w.book == .mul1) e.k.x8_tile_check else e.k.x8p_tile_check, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, e.stream, &a);
+             try e.stream.synchronize();
+             var got: [256]f32 = undefined;
+             try out_d.download(0, std.mem.sliceAsBytes(&got));
+             var want: [16][16]f32 = undefined;
+-            x8.decodeTile(cs.k, cs.raw[ti * tb ..][0..tb], &want);
++            x8.decodeTileBook(w.book, cs.k2, cs.raw[ti * tb ..][0..tb], &want);
+             same = same and std.mem.eql(u8, std.mem.sliceAsBytes(&got), std.mem.sliceAsBytes(&want));
+         };
+         if (!same) failures += 1;
+-        std.debug.print("{s} exlr8 tile decode on the device equals the host's (K{d} routed, K{d} shared, mul1 + E4M3)\n", .{ if (same) "PASS" else "FAIL", w.k, w.shared_k });
++        std.debug.print("{s} exlr8 tile decode on the device equals the host's ({s}; half bits up {d}, down {d}, shared {d})\n", .{ if (same) "PASS" else "FAIL", @tagName(w.book), w.k2u, w.k2d, w.k2s });
+     }
+     // 2. the expert kernels against the fp64 reference (whole experts at one rank: the split layout's rank 0 of 1)
+-    const g1: x8.Geom = .{ .k = w.k, .shared_k = w.shared_k, .hidden = H, .inter = INTER, .shared_inter = SHARED, .experts = EXPERTS, .world = 1, .rank = 0 };
++    const g1: x8.Geom = x8.Geom.of(w, H, INTER, SHARED, EXPERTS, 1, 0);
+     if (e.t.ranks != 1) return failures;
+     const up_part = try gpa.alloc(u8, g1.upBytes());
+     defer gpa.free(up_part);
+@@ -440,7 +440,7 @@ pub fn expertChecks(gpa: std.mem.Allocator, io: std.Io, e: *ergo.Engine, m: *con
+             x8.buildPart(g1, up_raw, down_raw, up_part, down_part);
+             x8.buildScales(g1, &l, ex, up_sc, down_sc);
+             const o = x8.offsets(g1, ex);
+-            try x8.matvecRef(gpa, w.k, up_part, up_sc, INTER, H, vecs[o.up_su..][0..H], vecs[o.up_sv..][0..INTER], x, y64[0..INTER]);
++            try x8.matvecRef(gpa, w.book, w.k2u, up_part, up_sc, INTER, H, vecs[o.up_su..][0..H], vecs[o.up_sv..][0..INTER], x, y64[0..INTER]);
+             for (act_ref, y64[0..INTER]) |*a, v| {
+                 const r = @max(bfr(@floatCast(v)), 0.0);
+                 a.* = bfr(r * r);
+@@ -452,13 +452,105 @@ pub fn expertChecks(gpa: std.mem.Allocator, io: std.Io, e: *ergo.Engine, m: *con
+                 flips += @intFromBool(v.* != r);
+             }
+             const du = diff(act, act_ref);
+-            try x8.matvecRef(gpa, w.k, down_part, down_sc, H, INTER, vecs[o.down_su..][0..INTER], vecs[o.down_sv..][0..H], act, y64);
++            try x8.matvecRef(gpa, w.book, w.k2d, down_part, down_sc, H, INTER, vecs[o.down_su..][0..INTER], vecs[o.down_sv..][0..H], act, y64);
+             for (y64, y_ref) |v, *r| r.* = @floatCast(v);
+             try e.y.download(slot * H * 4, std.mem.sliceAsBytes(y));
+             const dd = diff(y, y_ref);
+             const ok = du.rel < 2e-3 and dd.rel < 1e-5;
+             if (!ok) failures += 1;
+-            std.debug.print("{s} exlr8 expert {d} (K{d}) split {d}: up+relu^2 rel_l2 {e:.3} ({d} of {d} bf16 values differ), down rel_l2 {e:.3} max_abs {e:.3}\n", .{ if (ok) "PASS" else "FAIL", ex, w.k, split, du.rel, flips, INTER, dd.rel, dd.max_abs });
++            std.debug.print("{s} exlr8 expert {d} (half bits {d}/{d}) split {d}: up+relu^2 rel_l2 {e:.3} ({d} of {d} bf16 values differ), down rel_l2 {e:.3} max_abs {e:.3}\n", .{ if (ok) "PASS" else "FAIL", ex, w.k2u, w.k2d, split, du.rel, flips, INTER, dd.rel, dd.max_abs });
++        }
++    }
++    e.o.split_up = 1;
++    e.o.split_down = 1;
++    return failures;
++}
++
++/// expertChecks without the release on this machine: layer 1's one-rank slice (ERGO_X8=1, local or through
++/// ERGO_X8_FETCH) gives the tiles (the device decode against the host's, routed up, routed down, shared) and the
++/// parts, scales and vectors of the fp64 reference (the device layout is the slice's own).
++fn expertChecksSlice(gpa: std.mem.Allocator, e: *ergo.Engine, m: *const ergo.Moe, ids: []const u32, x: []const f32) !u32 {
++    var failures: u32 = 0;
++    const buf = try x8.readSlice(gpa, ".", 1, 1, 0);
++    defer gpa.free(buf);
++    const h = std.mem.bytesToValue(x8.SliceHeader, buf[0..@sizeOf(x8.SliceHeader)]);
++    const g1 = h.geom();
++    const w = g1.widths();
++    const words = buf[h.words_off..][0..h.words_len];
++    const scs: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, buf[h.scales_off..][0..h.scales_len]));
++    const vecs: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, buf[h.vecs_off..][0..h.vecs_len]));
++    // 1. the tile decode, bit for bit
++    {
++        var same = true;
++        var out_d = try cuda.DeviceBuffer.alloc(e.d, 256 * 4);
++        defer out_d.free();
++        const o = x8.offsets(g1, ids[0]);
++        const cases = [_]struct { k2: u32, raw: []const u8 }{
++            .{ .k2 = w.k2u, .raw = words[o.up_word * 4 ..][0..g1.upBytes()] },
++            .{ .k2 = w.k2d, .raw = words[o.down_word * 4 ..][0..g1.downBytes()] },
++            .{ .k2 = w.k2s, .raw = buf[h.shared_off..][0..h.shared_len] },
++        };
++        for (cases) |cs| for ([_]usize{ 0, 1, 777, 4095 }) |ti| {
++            const tb = x8.tileBytes2(cs.k2);
++            var tile_d = try cuda.DeviceBuffer.fromHost(e.d, cs.raw[ti * tb ..][0..tb]);
++            defer tile_d.free();
++            var a: cuda.launch.Args = .{};
++            a.add(tile_d.ptr);
++            a.add(e.lut.?.ptr);
++            a.add(if (w.book == .mul1) cs.k2 / 2 else cs.k2);
++            a.add(out_d.ptr);
++            try cuda.launch.launch(if (w.book == .mul1) e.k.x8_tile_check else e.k.x8p_tile_check, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, e.stream, &a);
++            try e.stream.synchronize();
++            var got: [256]f32 = undefined;
++            try out_d.download(0, std.mem.sliceAsBytes(&got));
++            var want: [16][16]f32 = undefined;
++            x8.decodeTileBook(w.book, cs.k2, cs.raw[ti * tb ..][0..tb], &want);
++            same = same and std.mem.eql(u8, std.mem.sliceAsBytes(&got), std.mem.sliceAsBytes(&want));
++        };
++        if (!same) failures += 1;
++        std.debug.print("{s} exlr8 tile decode on the device equals the host's ({s}; half bits up {d}, down {d}, shared {d}; from the slice)\n", .{ if (same) "PASS" else "FAIL", @tagName(w.book), w.k2u, w.k2d, w.k2s });
++    }
++    if (e.t.ranks != 1) return failures;
++    // 2. the expert kernels against the fp64 reference on the slice's parts
++    const y64 = try gpa.alloc(f64, H);
++    defer gpa.free(y64);
++    const act_ref = try gpa.alloc(f32, INTER);
++    defer gpa.free(act_ref);
++    const act_b = try gpa.alloc(u16, INTER);
++    defer gpa.free(act_b);
++    const act = try gpa.alloc(f32, INTER);
++    defer gpa.free(act);
++    const y_ref = try gpa.alloc(f32, H);
++    defer gpa.free(y_ref);
++    const y = try gpa.alloc(f32, H);
++    defer gpa.free(y);
++    for ([_]u32{ 1, 2, 4 }) |split| {
++        e.o.split_up = split;
++        e.o.split_down = split;
++        try e.expert(m, true, @intCast(ids.len));
++        try e.expert(m, false, @intCast(ids.len));
++        try e.stream.synchronize();
++        for (ids, 0..) |ex, slot| {
++            const o = x8.offsets(g1, ex);
++            try x8.matvecRef(gpa, w.book, w.k2u, words[o.up_word * 4 ..][0..g1.upBytes()], scs[o.up_sc..][0..g1.upScales()], INTER, H, vecs[o.up_su..][0..H], vecs[o.up_sv..][0..INTER], x, y64[0..INTER]);
++            for (act_ref, y64[0..INTER]) |*a, v| {
++                const r = @max(bfr(@floatCast(v)), 0.0);
++                a.* = bfr(r * r);
++            }
++            try e.moe_act.download(slot * INTER * 2, std.mem.sliceAsBytes(act_b));
++            var flips: usize = 0;
++            for (act_b, act, act_ref) |b, *v, r| {
++                v.* = ergo.ref.bf2f(b);
++                flips += @intFromBool(v.* != r);
++            }
++            const du = diff(act, act_ref);
++            try x8.matvecRef(gpa, w.book, w.k2d, words[o.down_word * 4 ..][0..g1.downBytes()], scs[o.down_sc..][0..g1.downScales()], H, INTER, vecs[o.down_su..][0..INTER], vecs[o.down_sv..][0..H], act, y64);
++            for (y64, y_ref) |v, *r| r.* = @floatCast(v);
++            try e.y.download(slot * H * 4, std.mem.sliceAsBytes(y));
++            const dd = diff(y, y_ref);
++            const ok = du.rel < 2e-3 and dd.rel < 1e-5;
++            if (!ok) failures += 1;
++            std.debug.print("{s} exlr8 expert {d} (half bits {d}/{d}) split {d}: up+relu^2 rel_l2 {e:.3} ({d} of {d} bf16 values differ), down rel_l2 {e:.3} max_abs {e:.3}\n", .{ if (ok) "PASS" else "FAIL", ex, w.k2u, w.k2d, split, du.rel, flips, INTER, dd.rel, dd.max_abs });
+         }
+     }
+     e.o.split_up = 1;
+-- 
+2.43.0
+

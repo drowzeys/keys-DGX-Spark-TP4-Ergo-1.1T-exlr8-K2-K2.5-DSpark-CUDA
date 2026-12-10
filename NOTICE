@@ -1,0 +1,39 @@
+keys-DGX-Spark-TP4-Ergo-1.1T-exlr8-K2-K2.5-DSpark-CUDA
+A recipe and patches for serving Amazon Ergo 1.1T from Kindling AI's exlr8 quantizations (K2: main branch, mul1
+codebook; K2.5: k2.5 branch, pmul1x-f16 codebook) on four DGX Sparks at tensor parallel 4, with the Ergo DSpark draft
+for speculative decoding.
+
+The patches in patches/ modify TensorFold (https://github.com/ashhart/TensorFold, Apache-2.0, Copyright 2026
+TensorFold contributors) at commit 038b7a6a96ec5ed8de0964ee78aeec52b1c858b0. Patches 0001 and 0002 are the same as in
+keys-DGX-Spark-TP4-Ergo-1.1T-TFQ-3.00-DSpark-CUDA v1.1; 0003 adds the exlr8 K2 path and long context, 0004 the K2.5
+path. TensorFold's own NOTICE is reproduced in NOTICE-TensorFold and its third-party notices (with the patches'
+additions for the DSpark draft and the exlr8 formats) in THIRD_PARTY_NOTICES.md.
+
+The exlr8 format, the manifests and both quantizations are Kindling AI's (https://huggingface.co/kindlingai,
+format and manifests CC BY 4.0); the main-branch quant was computed on Campfire (campfire.kindlingai.dev) by its
+contributors, keys among them. The codebook, bit order, tile placement and rotation lineage is ExLlamaV3's
+(https://github.com/turboderp-org/exllamav3, MIT, Copyright (c) 2025 Turboderp). The side-vector assembly and the
+pmul1x-f16 pair-state decode follow Tessera (https://github.com/kindlingai/tessera, MIT, Copyright (c) 2026 Matt
+Mastracci); no Tessera or exlr8 source is included. Patch 0002's programmatic dependent launch, fused exchange sum +
+norm and cost-aware draft length also follow ideas from Tessera.
+
+The engine's expert kernels start from TensorFold's Ergo and TFQ5 kernels; the TFQ-3.00 comparison numbers are from
+TensorFold's Ergo-TFQ-3.00 quantization (https://github.com/ashhart/TFQ). The DSpark draft's model math and drafting
+procedure follow vLLM (https://github.com/vllm-project/vllm, Apache-2.0, Copyright contributors to the vLLM
+project); no vLLM code is included or run. The model split and load-time Q8/Q4 packing are carried from the sister
+Mac recipe (https://github.com/drowzeys/keys-Mac-M5U-512GB-256GB-TP2-Ergo-Dspark-MXFP4). The prompt cache follows
+TensorFold's prompt cache design and the sliding-window snapshot scheme of the sister Kimi K3.1 Pro Mac TP=2 DSpark
+recipe (github.com/drowzeys).
+
+prompts/p2k_text.ids and prompts/p16k_text.ids are token ids of a chat prompt around TensorFold's documentation
+(Apache-2.0, Copyright 2026 TensorFold contributors), used as long benchmark prompts. The other prompt files are
+token ids of short benign requests written for this recipe.
+
+Model weights are not distributed here. Amazon Ergo (https://huggingface.co/Amazon-FMR/Ergo-bf16), its exlr8
+quantizations (https://huggingface.co/kindlingai/amazon-ergo-exlr8-k2-k3-k4) and the draft Amazon-FMR/Ergo-dspark
+are under the Amazon Ergo Open-Weights License (https://huggingface.co/Amazon-FMR/Ergo-bf16/blob/main/LICENSE.md);
+the scripts download them from Hugging Face. NCCL (NVIDIA, BSD-3-Clause) is downloaded from NVIDIA's
+nvidia-nccl-cu13 wheel on PyPI and is not distributed here.
+
+This repository is an independent recipe and is not affiliated with or endorsed by Amazon, Kindling AI, the
+TensorFold project, the vLLM project or NVIDIA.

@@ -1,0 +1,26 @@
+##### k25q: ERGO_FMT=q8 ERGO_HEAD_FMT=q8 ERGO_GATHER_REDUCE=1 ERGO_MEM_FLOOR_GIB=8 ERGO_HASH=1 ERGO_CONTEXT=16384 ERGO_SPLIT=1 ERGO_SPLIT_UP=8 ERGO_SPLIT_DOWN=8 ERGO_CHUNK=1024 ERGO_PICK_BATCH=1024 ERGO_GRAPH=1 TF_TP_MAILBOX_MAX_KB=1024 ERGO_TFQ5_MMA=1 ERGO_XCHG=1 ERGO_OVERLAP=1 ERGO_ROUTER8=1 ERGO_MMA_PF=1 ERGO_XCHG_GROUP=1 ERGO_QMM2=1 ERGO_ATTN_OVERLAP=1 ERGO_FUSE_PACK=1 ERGO_SHARED_EARLY=1 ERGO_ATTN_FA=1 ERGO_GSQ_ASYNC=1 ERGO_GATHER16=1 ERGO_MMA_LDSM=1 ERGO_X8=1 ERGO_X8_FETCH='ssh -o BatchMode=yes -o Compression=no user@storage-host cat' ERGO_FORCE=~/ergo-tools/f_prose0.ids,~/ergo-tools/f_prose1.ids,~/ergo-tools/f_prose2.ids,~/ergo-tools/f_prose3.ids,~/ergo-tools/f_code0.ids,~/ergo-tools/f_code1.ids,~/ergo-tools/f_chat0.ids,~/ergo-tools/f_chat1.ids,~/ergo-tools/force0.ids,~/ergo-tools/force1.ids,~/ergo-tools/force2.ids ERGO_LOGDUMP=~/ergo-logs/q-k25q ERGO_SHARED_OVL=1 ERGO_EMB_CACHE=256 ERGO_EMB_BCAST=1 ERGO_EMB_WARM_OWN=1 ERGO_EMB_SKIP0=1 ERGO_VERIFY_GROUP=1 ERGO_SPEC_TRIM=1 ERGO_QMM3=1 ERGO_MEMLOG=1 ERGO_PDL=1 ERGO_FUSE_NORM=1 ERGO_SPEC=$HOME/models/Ergo-dspark ERGO_SPEC_FMT=q4 ERGO_SPEC_ROWS=7 ERGO_SPEC_CONF=0.5 ERGO_DENSE_REMOTE='ssh -o BatchMode=yes -o Compression=no user@storage-host python3 scripts/rangeserve.py ~/ergo-k25-rel' ERGO_CONTEXT=16384 ERGO_PP=1 ERGO_WIRE_BF16=1 ERGO_SHARED_PIECES=4 ERGO_FA2=1 ERGO_ATTN_LONG=1024 ERGO_SPEC_ON=0
+drop: r0 87.72  r1 87.65  r2 87.93  r3 88.36  
+RESULT rank 0: DSpark draft 0.62 GiB
+prompt 33: TTFT 0.345 s, decode 19.49 tok/s (51.3 ms)
+HASH rank 0 all 256 steps: 4eedb7128cf29236
+prompt 33: TTFT 0.303 s, decode 19.44 tok/s (51.4 ms)
+HASH rank 0 all 256 steps: c9bffc6e17369b6f
+prompt 33: TTFT 0.320 s, decode 19.42 tok/s (51.5 ms)
+HASH rank 0 all 256 steps: 42aa07a5be0edbca
+prompt 33: TTFT 0.320 s, decode 19.34 tok/s (51.7 ms)
+HASH rank 0 all 256 steps: 1ff4cd0431a97b2c
+prompt 33: TTFT 0.348 s, decode 19.47 tok/s (51.4 ms)
+HASH rank 0 all 256 steps: 1ab9a7cda024edb0
+prompt 33: TTFT 0.338 s, decode 19.47 tok/s (51.4 ms)
+HASH rank 0 all 256 steps: 89de255964dfedab
+prompt 33: TTFT 0.352 s, decode 19.42 tok/s (51.5 ms)
+HASH rank 0 all 256 steps: 307281771b735427
+prompt 33: TTFT 0.312 s, decode 19.36 tok/s (51.6 ms)
+HASH rank 0 all 256 steps: 3239fdfdb6e6f084
+prompt 93: TTFT 0.568 s, decode 19.25 tok/s (51.9 ms)
+HASH rank 0 all 256 steps: 48b5093b9337e4f5
+prompt 96: TTFT 0.569 s, decode 19.47 tok/s (51.4 ms)
+HASH rank 0 all 256 steps: 52dd0ca42976299d
+prompt 2048: TTFT 4.536 s, decode 19.01 tok/s (52.6 ms)
+HASH rank 0 all 256 steps: ba35ac5a51550944
+rank hashes agree: 1 distinct sequence(s)

@@ -1,0 +1,2600 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: drowzeys <264866615+drowzeys@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:00:00 +0000
+Subject: [PATCH] ergo cuda: faster prompts (all exact), exact prompt cache,
+ cost-aware DSpark rows
+
+The 2026-12-08 engine (development commits 9a06f47e, b0d56402, d29b0b02, c55923d7, 95ebab63, 58610346 after
+6745dbea). Every lever below is exact: the sequence hashes and generated tokens are the same as without it.
+
+Prompt calls (TFQ v6 overlap path):
+- ERGO_PP: a MoE layer's attention, boundaries and routers run as two halves of rows; half A's exchange sum runs on
+  the second stream under half B's attention, the experts stay one pass over all rows, and the routed own-channel
+  sums are gathered a half at a time.
+- ERGO_WIRE_BF16: the gathered halves of the large exchange sums and the routed own-channel sums cross as bf16
+  (the boundary reads them only through a bf16 round, so the same bits); 146 -> 110 MB a layer and 1024-row chunk
+  a rank.
+- ERGO_SHARED_PIECES=N: the shared expert's exchange sum in N row pieces, each queued after a batch's activation
+  gather (N = 4; 8 deadlocks: 1 MiB pieces take the RoCE small path on a second stream).
+- ERGO_GSQ_ASYNC on TFQ v6: a batch's square sums gathered on a third stream, added after the next batch.
+- ERGO_MMA6_PF: the TFQ v6 prompt expert kernel loads the next column block's weight words a block ahead.
+- ERGO_ROUTER16 (off by default): router logits sixteen rows by sixteen experts a block.
+- ERGO_SHARED_FMT=q4: LOSSY, for tests only.
+
+Decode:
+- ERGO_PDL: kernels launch with programmatic dependent launch (each starts with griddepcontrol.wait).
+- ERGO_FUSE_NORM: an attention sum taken as one gather is added inside the boundary kernel.
+- ERGO_SPEC_ADAPT=1: a round's verify rows maximise expected accepted tokens over a measured cost table, the
+  drafts' acceptance learned from the draft's confidence head (identical on every rank).
+
+Serve:
+- Exact prompt cache (one slot): a prompt is fed from the longest token prefix the ranks hold whose state equals a
+  cold run's; positions written by decode/verify kernels are recomputed with the prompt kernels while idle (256-row
+  refill calls, given up as soon as a command waits), with the DSpark draft's context. Sliding-window layers keep
+  a ring plus 4 snapshots (24 MiB a rank each). ERGO_PCACHE=0 turns it off; control command FORGET starts the next
+  request cold; END carries a hash of the first token's logits (cold vs cached checks).
+- tools/ergo/ergo_openai.py: the OpenAI-style front end with cache_prompt and usage.prompt_tokens_details.
+- gen: ERGO_RUNVAR (per-run settings in one load), ERGO_FEATDUMP (draft features).
+
+Ergo-TFQ-3.00, four ranks: 2k prompt 4.04 -> 3.14 s, 16k 34.06 -> 26.38 s (gen); DSpark 8-prompt set +0.6% to
++5.0% with ERGO_SPEC_ADAPT.
+
+Ideas after Tessera (https://github.com/kindlingai/tessera, MIT, Copyright 2026 Matt Mastracci): PDL on hot
+kernels, the fused exchange sum + norm, adaptive draft length; no Tessera code adapted. The prompt cache design
+follows TensorFold's prompt cache (exact reuse, message-start states) and the sister Kimi K3.1 Mac TP=2 recipe
+(synchronized per-rank snapshots of sliding-window rings).
+---
+ tools/ergo/ergo_openai.py        | 356 ++++++++++++++++++++++++
+ zig/kernels/cuda/ergo.cu         | 350 +++++++++++++++++++-----
+ zig/kernels/cuda/tfq6_common.cuh |  28 +-
+ zig/src/families/ergo/cuda.zig   | 445 +++++++++++++++++++++++++++++-
+ zig/tests/cuda/ergo_main.zig     | 447 ++++++++++++++++++++++++++++++-
+ 5 files changed, 1531 insertions(+), 95 deletions(-)
+ create mode 100644 tools/ergo/ergo_openai.py
+
+diff --git a/tools/ergo/ergo_openai.py b/tools/ergo/ergo_openai.py
+new file mode 100644
+index 000000000..f0a6c6484
+--- /dev/null
++++ b/tools/ergo/ergo_openai.py
+@@ -0,0 +1,356 @@
++#!/usr/bin/env python3
++"""OpenAI-style HTTP front end for `tf-ergo-cuda serve` (rank 0's control port).
++
++It renders the checkpoint's chat template, tokenizes, sends the ids to the ranks and turns the tokens that come
++back into chat completions (streamed or whole). One request runs at a time; the others wait their turn.
++
++  ergo_openai.py --model-dir DIR [--ctl 127.0.0.1:8189] [--host 0.0.0.0] [--port 8401] [--name ergo]
++
++Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions.
++Request fields read: messages | prompt, max_tokens | max_completion_tokens, temperature, top_p, top_k, seed, stop,
++stream, stream_options.include_usage, tools (rendered by the template only), enable_thinking |
++chat_template_kwargs.enable_thinking, cache_prompt (false: the ranks start this prompt cold). Text the model writes
++before its end-of-thinking token is returned as `reasoning_content`.
++
++Prompt cache: the ranks keep the last request's state and feed a prompt from the longest token prefix they hold
++exactly (the engine's PCache); usage.prompt_tokens_details.cached_tokens says how many positions were reused, and
++usage.timings.logits_hash hashes the first token's logits to compare cold and cached runs.
++"""
++import argparse
++import json
++import os
++import random
++import socket
++import threading
++import time
++import uuid
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++
++import jinja2
++import jinja2.ext
++import jinja2.sandbox
++from tokenizers import Tokenizer
++
++
++class Model:
++    def __init__(self, model_dir, ctl, name):
++        self.name = name
++        self.ctl = ctl
++        self.tok = Tokenizer.from_file(os.path.join(model_dir, "tokenizer.json"))
++        env = jinja2.sandbox.ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[jinja2.ext.loopcontrols])
++
++        def raise_exception(msg):
++            raise jinja2.TemplateError(msg)
++
++        env.globals["raise_exception"] = raise_exception
++        env.filters["tojson"] = lambda v, **kw: json.dumps(v, ensure_ascii=False, **{k: kw[k] for k in kw if k in ("indent", "separators", "sort_keys")})
++        with open(os.path.join(model_dir, "chat_template.jinja")) as f:
++            self.template = env.from_string(f.read())
++        gen = {}
++        try:
++            with open(os.path.join(model_dir, "generation_config.json")) as f:
++                gen = json.load(f)
++        except OSError:
++            pass
++        eos = gen.get("eos_token_id", 1)
++        self.stop_ids = list(eos) if isinstance(eos, list) else [eos]
++        self.temperature = float(gen.get("temperature", 1.0))
++        self.top_p = float(gen.get("top_p", 1.0))
++        self.top_k = int(gen.get("top_k", 0))
++        self.think_end = self.tok.token_to_id("<ctrl2>")
++        self.lock = threading.Lock()
++        self.sock = None
++        self.rbuf = b""
++
++    def render(self, body):
++        kwargs = dict(body.get("chat_template_kwargs") or {})
++        if "enable_thinking" in body:
++            kwargs["enable_thinking"] = bool(body["enable_thinking"])
++        if body.get("reasoning_effort") == "none":
++            kwargs["enable_thinking"] = False
++        text = self.template.render(messages=body["messages"], tools=body.get("tools"), add_generation_prompt=True, **kwargs)
++        return text, kwargs.get("enable_thinking", True)
++
++    def encode(self, text):
++        return self.tok.encode(text, add_special_tokens=False).ids
++
++    def decode(self, ids):
++        return self.tok.decode(ids, skip_special_tokens=True)
++
++    # ---- control port (the caller holds self.lock)
++    def _connect(self):
++        if self.sock is None:
++            host, port = self.ctl.rsplit(":", 1)
++            self.sock = socket.create_connection((host, int(port)), timeout=10)
++            self.sock.settimeout(None)
++            self.rbuf = b""
++
++    def _drop(self):
++        if self.sock is not None:
++            try:
++                self.sock.close()
++            except OSError:
++                pass
++        self.sock = None
++
++    def _line(self):
++        while b"\n" not in self.rbuf:
++            chunk = self.sock.recv(65536)
++            if not chunk:
++                raise ConnectionError("the ranks closed the control port")
++            self.rbuf += chunk
++        line, self.rbuf = self.rbuf.split(b"\n", 1)
++        return line.decode()
++
++    def generate(self, ids, max_new, temperature, top_p, top_k, seed, cache=True):
++        """Yields ("tok", id) for each token, then ("end", reason, stats). Closing the generator early stops the ranks."""
++        self._connect()
++        if not cache:
++            self.sock.sendall(b"FORGET\n")
++        head = [max_new, repr(float(temperature)), top_k, repr(float(top_p)), seed, len(self.stop_ids), *self.stop_ids, len(ids)]
++        self.sock.sendall(("GEN " + " ".join(str(x) for x in head) + " " + " ".join(map(str, ids)) + "\n").encode())
++        ended = False
++        try:
++            while True:
++                parts = self._line().split()
++                if parts[0] == "TOK":
++                    yield ("tok", int(parts[1]))
++                elif parts[0] == "END":
++                    ended = True
++                    stats = dict(zip(("prompt_tokens", "held_tokens", "new_tokens", "prompt_ms", "decode_ms"), map(int, parts[2:7])))
++                    if len(parts) > 7:
++                        stats["logits_hash"] = parts[7]
++                    yield ("end", parts[1], stats)
++                    return
++        except (OSError, ConnectionError):
++            self._drop()
++            raise
++        finally:
++            if not ended and self.sock is not None:
++                # stop the ranks and read up to their END so the next request starts clean
++                try:
++                    self.sock.sendall(b"STOP\n")
++                    while not self._line().startswith("END"):
++                        pass
++                except (OSError, ConnectionError):
++                    self._drop()
++
++
++class Splitter:
++    """Tokens in, text pieces out: ("reasoning" | "content", text). Holds back an incomplete character and any tail
++    that could be the start of a stop string."""
++
++    def __init__(self, model, thinking, stops):
++        self.m = model
++        self.kind = "reasoning" if thinking else "content"
++        self.ids = []
++        self.sent = 0  # characters of this segment's text already given out
++        self.stops = [s for s in stops if s]
++        self.hit = False
++
++    def _text(self):
++        return self.m.decode(self.ids)
++
++    def push(self, tok):
++        out = []
++        if self.kind == "reasoning" and tok == self.m.think_end:
++            rest = self._text()[self.sent:]
++            if rest:
++                out.append(("reasoning", rest))
++            self.kind, self.ids, self.sent = "content", [], 0
++            return out
++        self.ids.append(tok)
++        text = self._text()
++        if text.endswith("�"):
++            return out
++        end = len(text)
++        if self.kind == "content":
++            for s in self.stops:
++                at = text.find(s, max(0, self.sent - len(s)))
++                if at >= 0:
++                    self.hit = True
++                    end = min(end, at)
++            if not self.hit:
++                for s in self.stops:
++                    for k in range(min(len(s) - 1, len(text)), 0, -1):
++                        if text.endswith(s[:k]):
++                            end = min(end, len(text) - k)
++                            break
++        if end > self.sent:
++            out.append((self.kind, text[self.sent:end]))
++            self.sent = end
++        return out
++
++    def flush(self):
++        if self.hit:
++            return []
++        rest = self._text()[self.sent:]
++        self.sent += len(rest)
++        return [(self.kind, rest)] if rest else []
++
++
++class Handler(BaseHTTPRequestHandler):
++    protocol_version = "HTTP/1.1"
++    model = None
++    api_key = None
++
++    def log_message(self, fmt, *args):
++        print("%s %s" % (time.strftime("%H:%M:%S"), fmt % args), flush=True)
++
++    def _json(self, code, obj):
++        data = json.dumps(obj).encode()
++        self.send_response(code)
++        self.send_header("Content-Type", "application/json")
++        self.send_header("Content-Length", str(len(data)))
++        self.end_headers()
++        self.wfile.write(data)
++
++    def _error(self, code, msg):
++        self._json(code, {"error": {"message": msg, "type": "invalid_request_error" if code < 500 else "server_error"}})
++
++    def _allowed(self):
++        if not self.api_key:
++            return True
++        return self.headers.get("Authorization", "") == "Bearer " + self.api_key
++
++    def do_GET(self):
++        if self.path == "/health":
++            return self._json(200, {"status": "ok"})
++        if not self._allowed():
++            return self._error(401, "wrong or missing API key")
++        if self.path == "/v1/models":
++            return self._json(200, {"object": "list", "data": [{"id": self.model.name, "object": "model", "owned_by": "local"}]})
++        self._error(404, "no such route")
++
++    def do_POST(self):
++        if not self._allowed():
++            return self._error(401, "wrong or missing API key")
++        chat = self.path == "/v1/chat/completions"
++        if not chat and self.path != "/v1/completions":
++            return self._error(404, "no such route")
++        try:
++            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
++            m = self.model
++            if chat:
++                text, thinking = m.render(body)
++            else:
++                text, thinking = body["prompt"], False
++                if not isinstance(text, str):
++                    raise ValueError("prompt must be one string")
++            ids = m.encode(text)
++            if not ids:
++                raise ValueError("empty prompt")
++            max_new = int(body.get("max_completion_tokens") or body.get("max_tokens") or 1024)
++            temperature = float(body["temperature"]) if body.get("temperature") is not None else m.temperature
++            top_p = float(body["top_p"]) if body.get("top_p") is not None else m.top_p
++            top_k = int(body["top_k"]) if body.get("top_k") is not None else m.top_k
++            seed = int(body["seed"]) & 0x7FFFFFFF if body.get("seed") is not None else random.getrandbits(31)
++            stops = body.get("stop") or []
++            stops = [stops] if isinstance(stops, str) else list(stops)
++            stream = bool(body.get("stream"))
++            usage_wanted = bool((body.get("stream_options") or {}).get("include_usage"))
++            cache = body.get("cache_prompt", True) is not False
++        except Exception as ex:  # a malformed request
++            return self._error(400, "%s: %s" % (type(ex).__name__, ex))
++
++        rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
++        created = int(time.time())
++        obj = "chat.completion" if chat else "text_completion"
++
++        def chunk(delta, finish=None, usage=None):
++            c = {"id": rid, "object": obj + ".chunk" if chat else obj, "created": created, "model": m.name, "choices": []}
++            if delta is not None or finish is not None:
++                ch = {"index": 0, "finish_reason": finish}
++                if chat:
++                    ch["delta"] = delta or {}
++                else:
++                    ch["text"] = (delta or {}).get("content", "")
++                c["choices"].append(ch)
++            if usage is not None:
++                c["usage"] = usage
++            return ("data: " + json.dumps(c) + "\n\n").encode()
++
++        with m.lock:
++            split = Splitter(m, thinking, stops)
++            pieces = {"reasoning": [], "content": []}
++            finish, stats, n_new = "length", {}, 0
++            gen = m.generate(ids, max(1, max_new), temperature, top_p, top_k, seed, cache)
++            try:
++                if stream:
++                    self.send_response(200)
++                    self.send_header("Content-Type", "text/event-stream")
++                    self.send_header("Cache-Control", "no-cache")
++                    self.send_header("Connection", "close")
++                    self.end_headers()
++                    if chat:
++                        self.wfile.write(chunk({"role": "assistant", "content": ""}))
++                        self.wfile.flush()
++
++                def emit(parts):
++                    for kind, text in parts:
++                        pieces[kind].append(text)
++                        if stream:
++                            self.wfile.write(chunk({"reasoning_content" if kind == "reasoning" else "content": text}))
++                            self.wfile.flush()
++
++                for ev in gen:
++                    if ev[0] == "tok":
++                        n_new += 1
++                        emit(split.push(ev[1]))
++                        if split.hit:
++                            finish = "stop"
++                            break
++                    else:
++                        finish = {"stop": "stop", "length": "length", "context": "length", "cancel": "stop"}.get(ev[1], "stop")
++                        stats = ev[2]
++                emit(split.flush())
++            except (BrokenPipeError, ConnectionResetError):
++                gen.close()  # the client went away: stop the ranks
++                return
++            except ConnectionError as ex:
++                if not stream:
++                    return self._error(503, str(ex))
++                return
++            finally:
++                gen.close()
++        usage = {"prompt_tokens": len(ids), "completion_tokens": n_new, "total_tokens": len(ids) + n_new}
++        if stats:
++            usage["timings"] = stats
++            usage["prompt_tokens_details"] = {"cached_tokens": stats.get("held_tokens", 0)}
++        if stream:
++            self.wfile.write(chunk({}, finish))
++            if usage_wanted:
++                self.wfile.write(chunk(None, None, usage))
++            self.wfile.write(b"data: [DONE]\n\n")
++            self.wfile.flush()
++            self.close_connection = True
++            return
++        content = "".join(pieces["content"])
++        if chat:
++            msg = {"role": "assistant", "content": content}
++            if pieces["reasoning"]:
++                msg["reasoning_content"] = "".join(pieces["reasoning"])
++            choice = {"index": 0, "message": msg, "finish_reason": finish}
++        else:
++            choice = {"index": 0, "text": content, "finish_reason": finish}
++        self._json(200, {"id": rid, "object": obj, "created": created, "model": m.name, "choices": [choice], "usage": usage})
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--model-dir", required=True)
++    ap.add_argument("--ctl", default="127.0.0.1:8189")
++    ap.add_argument("--host", default="0.0.0.0")
++    ap.add_argument("--port", type=int, default=8401)
++    ap.add_argument("--name", default="ergo")
++    a = ap.parse_args()
++    Handler.model = Model(a.model_dir, a.ctl, a.name)
++    Handler.api_key = os.environ.get("ERGO_API_KEY") or None
++    srv = ThreadingHTTPServer((a.host, a.port), Handler)
++    srv.daemon_threads = True
++    print("ergo front end on %s:%d, ranks at %s" % (a.host, a.port, a.ctl), flush=True)
++    srv.serve_forever()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/zig/kernels/cuda/ergo.cu b/zig/kernels/cuda/ergo.cu
+index 10c232012..c2c6238af 100644
+--- a/zig/kernels/cuda/ergo.cu
++++ b/zig/kernels/cuda/ergo.cu
+@@ -8,6 +8,10 @@
+ #include "tfq6_common.cuh"
+ #include "tfq5_common.cuh"
+ 
++// ERGO_PDL: every kernel here waits for its predecessor's completion first (griddepcontrol.wait: a no-op unless the
++// launch carries the programmatic-serialization attribute), so a dependent launch only overlaps its block
++// scheduling with the predecessor's last wave (idea after Tessera's PDL decode, kindlingai/tessera, MIT)
++#define ERGO_PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
+ namespace ergo {
+ 
+ __device__ __forceinline__ float bf2f(uint16_t b) { return __uint_as_float(static_cast<uint32_t>(b) << 16); }
+@@ -49,7 +53,7 @@ __device__ __forceinline__ float inv_rms(float sum_sq, uint32_t n, float eps) {
+ extern "C" __global__ __launch_bounds__(1024) void tf_ergo_embed_norm(
+     const float* __restrict__ emb, const float* __restrict__ norm_w, float* __restrict__ residual,
+     uint16_t* __restrict__ h_out, uint32_t H, float eps
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ float sb[32];
+     uint32_t tid = threadIdx.x;
+     uint64_t off = static_cast<uint64_t>(blockIdx.x) * H;
+@@ -72,7 +76,7 @@ extern "C" __global__ __launch_bounds__(1024) void tf_ergo_residual_norm(
+     const float* __restrict__ post_w, const float* __restrict__ gates, const float* __restrict__ next_w,
+     float* __restrict__ residual, uint16_t* __restrict__ next_in,
+     uint32_t H, uint32_t has_shared, uint32_t has_next, float eps
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ float sb[32];
+     uint32_t tid = threadIdx.x;
+     uint64_t off = static_cast<uint64_t>(blockIdx.x) * H;
+@@ -152,10 +156,51 @@ extern "C" __global__ __launch_bounds__(1024) void tf_ergo_residual_norm(
+     }
+ }
+ 
++// tf_ergo_residual_norm without a shared branch, its branch the rank-order sum of `parts` gathered parts [parts][n]
++// (tf_ergo_sum_parts' sum, the same bits) read in place: the gather's sum and the boundary in one pass (idea after
++// Tessera's fused exchange sum + norm, kindlingai/tessera, MIT). H == 8192 only. Grid (rows), 1024.
++extern "C" __global__ __launch_bounds__(1024) void tf_ergo_residual_norm_p(
++    const float* __restrict__ gp, uint64_t n, uint32_t parts,
++    const float* __restrict__ post_w, const float* __restrict__ gates, const float* __restrict__ next_w,
++    float* __restrict__ residual, uint16_t* __restrict__ next_in, uint32_t H, float eps
++) { ERGO_PDL_WAIT();
++    __shared__ float sb[32];
++    uint32_t tid = threadIdx.x;
++    uint64_t off = static_cast<uint64_t>(blockIdx.x) * H;
++    constexpr uint32_t V = 8u;
++    float b[V], r[V];
++    float sq_b = 0.0f;
++    #pragma unroll
++    for (uint32_t i = 0u; i < V; ++i) {
++        uint32_t c = tid + i * 1024u;
++        float a = 0.0f;
++        for (uint32_t p = 0u; p < parts; ++p) a += gp[static_cast<uint64_t>(p) * n + off + c];
++        float v = ergo::bfr(a);
++        b[i] = v;
++        sq_b = fmaf(v, v, sq_b);
++    }
++    float inv_b = ergo::inv_rms(ergo::block_sum(sq_b, sb, 32u), H, eps);
++    float sq_r = 0.0f;
++    #pragma unroll
++    for (uint32_t i = 0u; i < V; ++i) {
++        uint32_t c = tid + i * 1024u;
++        float bn = b[i] * inv_b * post_w[c];
++        r[i] = fmaf(gates[c], bn, gates[H + c] * residual[off + c]);
++        residual[off + c] = r[i];
++        sq_r = fmaf(r[i], r[i], sq_r);
++    }
++    float inv_r = ergo::inv_rms(ergo::block_sum(sq_r, sb, 32u), H, eps);
++    #pragma unroll
++    for (uint32_t i = 0u; i < V; ++i) {
++        uint32_t c = tid + i * 1024u;
++        next_in[off + c] = ergo::f2bf(r[i] * inv_r * next_w[c]);
++    }
++}
++
+ // dst = the sum of `parts` fp32 buffers of `n` floats, in rank order (what the group's reduce does on the wire).
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_sum_parts(
+     const float* __restrict__ src, float* __restrict__ dst, uint32_t n, uint32_t parts
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t i = blockIdx.x * 256u + threadIdx.x;
+     if (i >= n) return;
+     float a = 0.0f;
+@@ -328,7 +373,7 @@ __device__ __forceinline__ void qmv8(
+ extern "C" __global__ __launch_bounds__(128) void NAME( \
+     const uint8_t* W, const uint16_t* S, const uint16_t* X, void* Y, \
+     uint32_t N, uint32_t K, uint32_t ldx, uint32_t ldy, uint32_t mode, uint32_t rows \
+-) { ergo::qmv8<FMT>(W, S, X, Y, N, K, ldx, ldy, mode, rows); }
++) { ERGO_PDL_WAIT(); ergo::qmv8<FMT>(W, S, X, Y, N, K, ldx, ldy, mode, rows); }
+ 
+ TF_ERGO_QMV8(tf_ergo_qmv8_bf16, 0)
+ TF_ERGO_QMV8(tf_ergo_qmv8_q8, 1)
+@@ -339,7 +384,7 @@ TF_ERGO_QMV8(tf_ergo_qmv8_q4, 2)
+ extern "C" __global__ __launch_bounds__(128) void NAME( \
+     const uint8_t* W, const uint16_t* S, const uint16_t* X, void* Y, \
+     uint32_t N, uint32_t K, uint32_t ldx, uint32_t ldy, uint32_t mode, uint32_t rows \
+-) { ergo::qmv8<FMT, 4u>(W, S, X, Y, N, K, ldx, ldy, mode, rows); }
++) { ERGO_PDL_WAIT(); ergo::qmv8<FMT, 4u>(W, S, X, Y, N, K, ldx, ldy, mode, rows); }
+ 
+ TF_ERGO_QMV4(tf_ergo_qmv4_bf16, 0)
+ TF_ERGO_QMV4(tf_ergo_qmv4_q8, 1)
+@@ -350,7 +395,7 @@ TF_ERGO_QMV4(tf_ergo_qmv4_q4, 2)
+ // which is exact for bf16 values no smaller than 2^-14 of the row's largest. Grid (rows), 256.
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_row_pow2(
+     const uint16_t* __restrict__ X, float* __restrict__ scale, uint32_t K, uint32_t ldx
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ float sb[8];
+     uint32_t row = blockIdx.x, tid = threadIdx.x;
+     const uint16_t* x = X + static_cast<uint64_t>(row) * ldx;
+@@ -702,7 +747,7 @@ __device__ __forceinline__ void qmm3(Smem3& sm,
+ extern "C" __global__ __launch_bounds__(256, 2) void tf_ergo_qmm3_q8(
+     const uint8_t* W, const uint16_t* S, const uint16_t* X, const float* xscale, void* Y,
+     uint32_t N, uint32_t K, uint32_t ldx, uint32_t ldy, uint32_t mode, uint32_t rows
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ ergo::Smem3 sm;
+     ergo::qmm3<0>(sm, W, S, X, xscale, Y, N, K, ldx, ldy, mode, rows);
+ }
+@@ -711,7 +756,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void tf_ergo_qmm3_q8(
+ extern "C" __global__ __launch_bounds__(256, MINB) void NAME( \
+     const uint8_t* W, const uint16_t* S, const uint16_t* X, const float* xscale, void* Y, \
+     uint32_t N, uint32_t K, uint32_t ldx, uint32_t ldy, uint32_t mode, uint32_t rows \
+-) { \
++) { ERGO_PDL_WAIT(); \
+     __shared__ ergo::QmmSmem sm; \
+     ergo::qmm64<FMT, false>(sm, W, S, X, xscale, Y, N, K, ldx, ldy, mode, rows); \
+ }
+@@ -720,7 +765,7 @@ extern "C" __global__ __launch_bounds__(256, MINB) void NAME( \
+ extern "C" __global__ __launch_bounds__(256, 1) void NAME( \
+     const uint8_t* W, const uint16_t* S, const uint16_t* X16, const float* xscale, void* Y, \
+     uint32_t N, uint32_t K, uint32_t ldx, uint32_t ldy, uint32_t mode, uint32_t rows \
+-) { \
++) { ERGO_PDL_WAIT(); \
+     __shared__ ergo::QmmSmemXp sm; \
+     ergo::qmm64<FMT, true>(sm, W, S, X16, xscale, Y, N, K, ldx, ldy, mode, rows); \
+ }
+@@ -736,7 +781,7 @@ TF_ERGO_QMMX(tf_ergo_qmmx_q4, 2)
+ // The prompt GEMM's x staged once: x16[r, c] = fp16(bf16 x[r, c] / scale[r]) as qmm64 stages it. Grid (rows), 256.
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_row_pack(
+     const uint16_t* __restrict__ X, const float* __restrict__ xscale, __half* __restrict__ x16, uint32_t K, uint32_t ldx
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t r = blockIdx.x;
+     float inv = 1.0f / __ldg(xscale + r);
+     const uint16_t* x = X + static_cast<uint64_t>(r) * ldx;
+@@ -751,7 +796,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_row_pack(
+ extern "C" __global__ __launch_bounds__(128) void NAME( \
+     const uint8_t* W, const uint16_t* S, const uint16_t* X, void* Y, \
+     uint32_t N, uint32_t K, uint32_t ldx, uint32_t ldy, uint32_t mode \
+-) { ergo::qmv<FMT>(W, S, X, Y, N, K, ldx, ldy, mode); }
++) { ERGO_PDL_WAIT(); ergo::qmv<FMT>(W, S, X, Y, N, K, ldx, ldy, mode); }
+ 
+ TF_ERGO_QMV(tf_ergo_qmv_bf16, 0)
+ TF_ERGO_QMV(tf_ergo_qmv_q8, 1)
+@@ -764,7 +809,7 @@ extern "C" __global__ __launch_bounds__(32) void tf_ergo_qk_norm_rope(
+     const float2* __restrict__ rope_cs, const uint32_t* __restrict__ kv_slots,
+     uint16_t* __restrict__ q_out, uint16_t* __restrict__ k_cache, uint16_t* __restrict__ v_cache,
+     uint32_t nq, uint32_t nkv, uint32_t hd, uint32_t use_rope, uint32_t ring, float eps
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t idx = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
+     uint32_t half = hd >> 1;
+     uint32_t stride = (nq + 2u * nkv) * hd;
+@@ -816,7 +861,7 @@ extern "C" __global__ __launch_bounds__(128) void tf_ergo_attn(
+     const uint16_t* __restrict__ q_in, const uint16_t* __restrict__ k_cache, const uint16_t* __restrict__ v_cache,
+     const uint32_t* __restrict__ seq_lens, uint16_t* __restrict__ out,
+     uint32_t nq, uint32_t nkv, uint32_t ring, uint32_t window, float scale
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ float tg_m[4];
+     __shared__ float tg_l[4];
+     __shared__ float tg_acc[4][128];
+@@ -888,7 +933,7 @@ extern "C" __global__ __launch_bounds__(128) void tf_ergo_attn_part(
+     const uint16_t* __restrict__ q_in, const uint16_t* __restrict__ k_cache, const uint16_t* __restrict__ v_cache,
+     const uint32_t* __restrict__ seq_lens, float* __restrict__ part,
+     uint32_t nq, uint32_t nkv, uint32_t split, float scale, uint32_t ring, uint32_t window
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ float tg_m[4];
+     __shared__ float tg_l[4];
+     __shared__ float tg_acc[4][128];
+@@ -959,7 +1004,7 @@ extern "C" __global__ __launch_bounds__(128) void tf_ergo_attn_part(
+ // Grid (nq, rows), 128.
+ extern "C" __global__ __launch_bounds__(128) void tf_ergo_attn_merge(
+     const float* __restrict__ part, uint16_t* __restrict__ out, uint32_t nq, uint32_t split
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t head = blockIdx.x, row = blockIdx.y, i = threadIdx.x;
+     const float* p = part + (static_cast<uint64_t>(row) * nq + head) * split * 132u;
+     float gm = -INFINITY;
+@@ -982,7 +1027,7 @@ extern "C" __global__ __launch_bounds__(128) void tf_ergo_attn_merge(
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_router_logits(
+     const uint16_t* __restrict__ X, const uint16_t* __restrict__ gate_t, const float* __restrict__ bias,
+     float* __restrict__ scratch, uint32_t H, uint32_t E
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t row = blockIdx.y;
+     uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+     uint32_t e = blockIdx.x * 8u + warp;
+@@ -1012,7 +1057,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_router_logits(
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_router_logits8(
+     const uint16_t* __restrict__ X, const uint16_t* __restrict__ gate_t, const float* __restrict__ bias,
+     float* __restrict__ scratch, uint32_t H, uint32_t E, uint32_t rows
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ uint2 xs[8][256];
+     uint32_t r0 = blockIdx.y * 8u;
+     uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+@@ -1058,12 +1103,63 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_router_logits8(
+     }
+ }
+ 
++// tf_ergo_router_logits8 sixteen rows by sixteen experts a block (half the weight and x re-reads; each logit the
++// same lane sums in the same order). Grid (E / 16, ceil(rows / 16)), 512.
++extern "C" __global__ __launch_bounds__(512) void tf_ergo_router_logits16(
++    const uint16_t* __restrict__ X, const uint16_t* __restrict__ gate_t, const float* __restrict__ bias,
++    float* __restrict__ scratch, uint32_t H, uint32_t E, uint32_t rows
++) { ERGO_PDL_WAIT();
++    __shared__ uint2 xs[16][256];
++    uint32_t r0 = blockIdx.y * 16u;
++    uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
++    uint32_t e = blockIdx.x * 16u + warp;
++    bool live = e < E;
++    uint32_t nr = min(16u, rows - r0);
++    const uint2* w4 = reinterpret_cast<const uint2*>(gate_t + static_cast<uint64_t>(live ? e : 0u) * H);
++    const uint2* x4 = reinterpret_cast<const uint2*>(X + static_cast<uint64_t>(r0) * H);
++    uint32_t k4 = H >> 2;
++    float a[16][4];
++    #pragma unroll
++    for (uint32_t r = 0u; r < 16u; ++r) a[r][0] = a[r][1] = a[r][2] = a[r][3] = 0.0f;
++    for (uint32_t c0 = 0u; c0 < k4; c0 += 256u) {
++        __syncthreads();
++        #pragma unroll
++        for (uint32_t r = threadIdx.x >> 8; r < 16u; r += 2u) xs[r][threadIdx.x & 255u] = r < nr ? __ldg(x4 + static_cast<uint64_t>(r) * k4 + c0 + (threadIdx.x & 255u)) : make_uint2(0u, 0u);
++        __syncthreads();
++        #pragma unroll 2
++        for (uint32_t j = lane; j < 256u; j += 32u) {
++            uint2 wv = __ldg(w4 + c0 + j);
++            float w0 = ergo::bf2f(wv.x & 0xFFFFu), w1 = ergo::bf2f(wv.x >> 16), w2 = ergo::bf2f(wv.y & 0xFFFFu), w3 = ergo::bf2f(wv.y >> 16);
++            #pragma unroll
++            for (uint32_t r = 0u; r < 16u; ++r) {
++                if (r < nr) {
++                    uint2 xv = xs[r][j];
++                    a[r][0] = fmaf(ergo::bf2f(xv.x & 0xFFFFu), w0, a[r][0]);
++                    a[r][1] = fmaf(ergo::bf2f(xv.x >> 16), w1, a[r][1]);
++                    a[r][2] = fmaf(ergo::bf2f(xv.y & 0xFFFFu), w2, a[r][2]);
++                    a[r][3] = fmaf(ergo::bf2f(xv.y >> 16), w3, a[r][3]);
++                }
++            }
++        }
++    }
++    if (!live) return;
++    #pragma unroll
++    for (uint32_t r = 0u; r < 16u; ++r) {
++        float logit = ergo::warp_sum((a[r][0] + a[r][1]) + (a[r][2] + a[r][3]));
++        if (lane != 0u || r >= nr) continue;
++        float p = (logit >= 0.0f) ? (1.0f / (1.0f + expf(-logit))) : (expf(logit) / (1.0f + expf(logit)));
++        float* sr = scratch + static_cast<uint64_t>(r0 + r) * 2u * E;
++        sr[e] = p;
++        sr[E + e] = p + bias[e];
++    }
++}
++
+ // Router, step 2: top-k by sigmoid + bias (the lower id wins a tie), weights = bf16(p / (sum + 1e-20) * scale).
+ // Every rank runs both steps on the same rows and gets the same picks. Grid (rows), 256; E <= 256, topk <= 8.
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_router_pick(
+     const float* __restrict__ scratch, uint32_t* __restrict__ out_ids, float* __restrict__ out_w,
+     uint32_t E, uint32_t topk, float scale
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ float score[256];
+     __shared__ float wv[8];
+     __shared__ uint32_t wi[8];
+@@ -1143,7 +1239,7 @@ extern "C" __global__ __launch_bounds__(32) void tf_ergo_tfq6_xq(
+     const uint16_t* __restrict__ x, const uint16_t* __restrict__ su_sv, const ErgoTfq6Desc* __restrict__ descs,
+     const uint32_t* __restrict__ ids, uint32_t* __restrict__ x_i8, float* __restrict__ x_sc,
+     uint32_t K, uint32_t topk, uint32_t first, uint32_t count, uint32_t per_slot
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t bc = blockIdx.x, slot = blockIdx.y, lane = threadIdx.x;
+     int32_t e = ergo::owned(ids, slot, first, count);
+     if (e < 0) return;
+@@ -1231,7 +1327,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_tfq6(
+     const ErgoTfq6Desc* __restrict__ descs, const uint32_t* __restrict__ ids,
+     const uint32_t* __restrict__ x_i8, const float* __restrict__ x_sc, void* __restrict__ y, float* __restrict__ partials,
+     uint32_t N, uint32_t K, uint32_t first, uint32_t count, uint32_t split, uint32_t mode
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ float yrot[128];
+     uint32_t slot = blockIdx.y;
+     int32_t e = ergo::owned(ids, slot, first, count);
+@@ -1329,7 +1425,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_tfq6_g(
+     const ErgoTfq6Desc* __restrict__ descs, const uint32_t* __restrict__ ids,
+     const uint32_t* __restrict__ x_i8, const float* __restrict__ x_sc, void* __restrict__ y, float* __restrict__ partials,
+     uint32_t N, uint32_t K, uint32_t first, uint32_t count, uint32_t split, uint32_t mode
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t slots = gridDim.y, slot = blockIdx.y;
+     int32_t e = ergo::owned(ids, slot, first, count);
+     if (e < 0) return;
+@@ -1465,7 +1561,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_tfq6_tiles(
+     const ErgoTfq6Desc* __restrict__ descs, const ErgoTfq6Tile* __restrict__ tiles,
+     const uint32_t* __restrict__ x_i8, const float* __restrict__ x_sc, void* __restrict__ y,
+     uint32_t N, uint32_t K, uint32_t mode
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ ergo::TileSmem sm;
+     ErgoTfq6Tile tile = tiles[blockIdx.y];
+     ErgoTfq6Desc d = descs[tile.expert];
+@@ -1513,7 +1609,7 @@ extern "C" __global__ __launch_bounds__(32) void tf_ergo_tfq6_finish(
+     const float* __restrict__ partials, const uint16_t* __restrict__ su_sv, const ErgoTfq6Desc* __restrict__ descs,
+     const uint32_t* __restrict__ ids, void* __restrict__ y,
+     uint32_t N, uint32_t first, uint32_t count, uint32_t split, uint32_t mode
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t br = blockIdx.x, slot = blockIdx.y, lane = threadIdx.x;
+     int32_t e = ergo::owned(ids, slot, first, count);
+     if (e < 0) return;
+@@ -1541,7 +1637,7 @@ extern "C" __global__ __launch_bounds__(32) void tf_ergo_tfq5_xrot(
+     const uint16_t* __restrict__ x, const uint16_t* __restrict__ su_sv, const ErgoTfq6Desc* __restrict__ descs,
+     const uint32_t* __restrict__ ids, float* __restrict__ x_rot,
+     uint32_t K, uint32_t topk, uint32_t first, uint32_t count, uint32_t per_slot
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t bc = blockIdx.x, slot = blockIdx.y, lane = threadIdx.x;
+     int32_t e = ergo::owned(ids, slot, first, count);
+     if (e < 0) return;
+@@ -1748,7 +1844,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_tfq5_r6(
+     const uint16_t* __restrict__ lut_f16, const ErgoTfq6Desc* __restrict__ descs, const uint32_t* __restrict__ ids,
+     const float* __restrict__ x_rot, void* __restrict__ y, float* __restrict__ partials,
+     uint32_t N, uint32_t K, uint32_t first, uint32_t count, uint32_t split, uint32_t mode
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ ergo::Tfq5Smem sm;
+     uint32_t slot = blockIdx.y;
+     int32_t e = ergo::owned(ids, slot, first, count);
+@@ -1807,7 +1903,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_tfq5_g(
+     const uint16_t* __restrict__ lut_f16, const ErgoTfq6Desc* __restrict__ descs, const uint32_t* __restrict__ ids,
+     const float* __restrict__ x_rot, void* __restrict__ y, float* __restrict__ partials,
+     uint32_t N, uint32_t K, uint32_t first, uint32_t count, uint32_t split, uint32_t mode
+-) {
++) { ERGO_PDL_WAIT();
+     constexpr uint32_t MAXG = 8u;
+     uint32_t slots = gridDim.y;
+     using namespace ergo;
+@@ -1920,7 +2016,7 @@ extern "C" __global__ __launch_bounds__(32) void tf_ergo_tfq5_finish(
+     const float* __restrict__ partials, const uint16_t* __restrict__ su_sv, const ErgoTfq6Desc* __restrict__ descs,
+     const uint32_t* __restrict__ ids, void* __restrict__ y,
+     uint32_t N, uint32_t first, uint32_t count, uint32_t split, uint32_t mode
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t br = blockIdx.x, slot = blockIdx.y, lane = threadIdx.x;
+     int32_t e = ergo::owned(ids, slot, first, count);
+     if (e < 0) return;
+@@ -1965,7 +2061,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_tfq5_tiles(
+     const uint32_t* __restrict__ W, const uint16_t* __restrict__ scales, const uint16_t* __restrict__ su_sv,
+     const uint16_t* __restrict__ lut_f16, const ErgoTfq6Desc* __restrict__ descs, const ErgoTfq6Tile* __restrict__ tiles,
+     const float* __restrict__ x_rot, void* __restrict__ y, uint32_t N, uint32_t K, uint32_t mode
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ ergo::Tile5Smem sm;
+     constexpr uint32_t tw = 24u, bw = 64u * tw;
+     ErgoTfq6Tile tile = tiles[blockIdx.y];
+@@ -2071,7 +2167,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_tfq5_tiles(
+ extern "C" __global__ __launch_bounds__(1024) void tf_ergo_slot_inv_rms(
+     const float* __restrict__ y, const uint32_t* __restrict__ ids, float* __restrict__ inv,
+     uint32_t H, uint32_t first, uint32_t count, float eps, uint32_t round_y
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ float sb[32];
+     uint32_t slot = blockIdx.x, tid = threadIdx.x;
+     if (ergo::owned(ids, slot, first, count) < 0) {
+@@ -2095,7 +2191,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_expert_combine(
+     const float* __restrict__ y, const uint32_t* __restrict__ ids, const float* __restrict__ weights,
+     const float* __restrict__ inv, const float* __restrict__ norm_scale, float* __restrict__ out,
+     uint32_t H, uint32_t topk, uint32_t first, uint32_t count, uint32_t round_y
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t row = blockIdx.y, c = blockIdx.x * 256u + threadIdx.x;
+     if (c >= H) return;
+     float acc = 0.0f;
+@@ -2121,7 +2217,7 @@ extern "C" __global__ __launch_bounds__(32) void tf_ergo_tfq5_xrot_b(
+     const uint16_t* __restrict__ x, const uint16_t* __restrict__ su_sv, const ErgoTfq6Desc* __restrict__ descs,
+     const uint32_t* __restrict__ ids, const uint32_t* __restrict__ order, float* __restrict__ x_rot,
+     uint32_t K, uint32_t topk, uint32_t first, uint32_t per_slot
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t bc = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
+     uint32_t slot = order[b];
+     ErgoTfq6Desc d = descs[ids[slot] - first];
+@@ -2138,7 +2234,7 @@ extern "C" __global__ __launch_bounds__(32) void tf_ergo_tfq6_xq_b(
+     const uint16_t* __restrict__ x, const uint16_t* __restrict__ su_sv, const ErgoTfq6Desc* __restrict__ descs,
+     const uint32_t* __restrict__ ids, const uint32_t* __restrict__ order, uint32_t* __restrict__ x_i8, float* __restrict__ x_sc,
+     uint32_t K, uint32_t topk, uint32_t first, uint32_t per_slot
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t bc = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
+     uint32_t slot = order[b];
+     ErgoTfq6Desc d = descs[ids[slot] - first];
+@@ -2157,7 +2253,7 @@ extern "C" __global__ __launch_bounds__(32) void tf_ergo_tfq6_xq_b(
+ // 1 / rms of each batch pick's output. Grid (picks), 1024.
+ extern "C" __global__ __launch_bounds__(1024) void tf_ergo_pick_inv_rms(
+     const float* __restrict__ y, float* __restrict__ inv, uint32_t H, float eps, uint32_t round_y
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ float sb[32];
+     uint32_t b = blockIdx.x, tid = threadIdx.x;
+     const float* yk = y + static_cast<uint64_t>(b) * H;
+@@ -2179,7 +2275,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_accum(
+     const float* __restrict__ inv, const float* __restrict__ norm_scale, const uint32_t* __restrict__ perm,
+     const uint32_t* __restrict__ korder, float* __restrict__ out,
+     uint32_t H, uint32_t topk, uint32_t first, uint32_t count, uint32_t round_y, uint32_t j0, uint32_t j1, uint32_t fresh
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t row = blockIdx.y, c = blockIdx.x * 256u + threadIdx.x;
+     if (c >= H) return;
+     float acc = fresh ? 0.0f : out[static_cast<uint64_t>(row) * H + c];
+@@ -2208,7 +2304,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_accum(
+ // Grid (ceil(part * ranks / 256), picks), 256.
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_interleave(
+     const float* __restrict__ src, float* __restrict__ dst, uint32_t picks, uint32_t part, uint32_t ranks
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t b = blockIdx.y, i = blockIdx.x * 256u + threadIdx.x;
+     if (i >= part * ranks) return;
+     uint32_t r = i / part;
+@@ -2222,7 +2318,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_interleave(
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_tfq6_ileave(
+     const float* __restrict__ g, uint32_t* __restrict__ x_i8, float* __restrict__ x_sc,
+     uint32_t picks, uint32_t part, uint32_t ranks, uint64_t stride
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t b = blockIdx.y, i = blockIdx.x * 256u + threadIdx.x;
+     uint32_t pw = part >> 2, ps = part >> 7;
+     if (i < pw * ranks) {
+@@ -2243,7 +2339,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_tfq6_ileave(
+ extern "C" __global__ __launch_bounds__(1024) void tf_ergo_split_pre(
+     const float* __restrict__ y, const uint32_t* __restrict__ ids, const uint32_t* __restrict__ order,
+     const float* __restrict__ norm_scale, float* __restrict__ z, float* __restrict__ sq_out, uint32_t nq, uint32_t round_y
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ float sb[32];
+     uint32_t b = blockIdx.x, tid = threadIdx.x;
+     uint32_t e = ids[order ? order[b] : b];
+@@ -2263,7 +2359,7 @@ extern "C" __global__ __launch_bounds__(1024) void tf_ergo_split_pre(
+ // would have it. Grid (ceil(n / 256), ranks), 256.
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_scatter(
+     const float* __restrict__ src, float* __restrict__ dst, uint32_t n, uint64_t stride, uint64_t off
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t r = blockIdx.y, i = blockIdx.x * 256u + threadIdx.x;
+     if (i >= n) return;
+     dst[static_cast<uint64_t>(r) * stride + off + i] = src[static_cast<uint64_t>(r) * n + i];
+@@ -2281,7 +2377,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_split_accum(
+     const uint32_t* __restrict__ korder, float* __restrict__ out, float* __restrict__ out_shared,
+     uint32_t H, uint32_t topk, uint32_t nq, uint32_t ranks, uint64_t stride, uint32_t picks,
+     uint32_t j0, uint32_t j1, uint32_t fresh, uint32_t sh_off, float eps
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t row = blockIdx.y, c = blockIdx.x * 256u + threadIdx.x;
+     if (c >= H) return;
+     uint32_t r = c / nq, cq = c - r * nq;
+@@ -2315,7 +2411,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_split_accum_own(
+     const float* __restrict__ z, const float* __restrict__ gsq, const float* __restrict__ weights,
+     const uint32_t* __restrict__ perm, const uint32_t* __restrict__ korder, float* __restrict__ out,
+     uint32_t H, uint32_t topk, uint32_t nq, uint32_t ranks, uint32_t picks, uint32_t j0, uint32_t j1, uint32_t fresh, float eps
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t row = blockIdx.y, cq = blockIdx.x * 256u + threadIdx.x;
+     if (cq >= nq) return;
+     float acc = fresh ? 0.0f : out[static_cast<uint64_t>(row) * nq + cq];
+@@ -2337,7 +2433,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_split_accum_own(
+ // Bench only: reads `n16` 16-byte words once (xor into one word a block), the device's read rate at that size.
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_bench_read(
+     const uint4* __restrict__ p, uint64_t n16, uint32_t* __restrict__ out
+-) {
++) { ERGO_PDL_WAIT();
+     uint64_t per = (n16 + gridDim.x - 1u) / gridDim.x;
+     uint64_t b0 = static_cast<uint64_t>(blockIdx.x) * per;
+     uint64_t b1 = b0 + per < n16 ? b0 + per : n16;
+@@ -2360,7 +2456,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_bench_read(
+ extern "C" __global__ __launch_bounds__(1024) void tf_dsp_add_rms(
+     float* __restrict__ res, const float* __restrict__ add, uint32_t parts, uint64_t stride,
+     const uint16_t* __restrict__ w, uint16_t* __restrict__ y, uint32_t H, float eps
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ float sb[32];
+     uint32_t row = blockIdx.x, tid = threadIdx.x;
+     uint64_t off = static_cast<uint64_t>(row) * H;
+@@ -2386,7 +2482,7 @@ extern "C" __global__ __launch_bounds__(128) void tf_dsp_qk(
+     const float* __restrict__ x, uint32_t ld, const uint16_t* __restrict__ qn, const uint16_t* __restrict__ kn,
+     uint16_t* __restrict__ q_out, uint16_t* __restrict__ k_cache, uint16_t* __restrict__ v_cache,
+     uint32_t nq, uint32_t nkv, uint32_t pos0, float theta, float eps, const uint32_t* __restrict__ pos_dev
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ float sb[4];
+     __shared__ float v[128];
+     if (pos_dev) pos0 = pos_dev[0] - 1u; // a block's first key length, minus its own key
+@@ -2416,7 +2512,7 @@ extern "C" __global__ __launch_bounds__(128) void tf_dsp_qk(
+ // act = bf16(silu(bf16 gate) * bf16 up) from gu fp32 [rows, 2 * I] (gate then up). Grid (ceil(I / 256), rows), 256.
+ extern "C" __global__ __launch_bounds__(256) void tf_dsp_silu_mul(
+     const float* __restrict__ gu, uint16_t* __restrict__ act, uint32_t I
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t row = blockIdx.y, i = blockIdx.x * 256u + threadIdx.x;
+     if (i >= I) return;
+     float g = ergo::bfr(gu[static_cast<uint64_t>(row) * 2u * I + i]);
+@@ -2427,7 +2523,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_dsp_silu_mul(
+ // The target's residual rows as the draft's features: aux[row, slot * H + c] = bf16(res[row, c]). Grid (H / 256, rows), 256.
+ extern "C" __global__ __launch_bounds__(256) void tf_dsp_aux(
+     const float* __restrict__ res, uint16_t* __restrict__ aux, uint32_t H, uint32_t slot, uint32_t slots
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t row = blockIdx.y, c = blockIdx.x * 256u + threadIdx.x;
+     if (c >= H) return;
+     aux[(static_cast<uint64_t>(row) * slots + slot) * H + c] = ergo::f2bf(res[static_cast<uint64_t>(row) * H + c]);
+@@ -2439,7 +2535,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_dsp_aux(
+ extern "C" __global__ __launch_bounds__(256) void tf_dsp_mk_part(
+     const float* __restrict__ base, const uint16_t* __restrict__ w2, const float* __restrict__ me,
+     float* __restrict__ bval, uint32_t* __restrict__ bidx, uint32_t n, uint32_t v0
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ float sv[8];
+     __shared__ uint32_t si[8];
+     uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+@@ -2470,7 +2566,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_dsp_mk_final(
+     const float* __restrict__ bval, const uint32_t* __restrict__ bidx, uint32_t nblk,
+     const uint16_t* __restrict__ w1, uint32_t v0, uint32_t n, uint32_t lookup, float* __restrict__ cand,
+     const uint32_t* __restrict__ lookup_dev
+-) {
++) { ERGO_PDL_WAIT();
+     if (lookup_dev) lookup = lookup_dev[0];
+     __shared__ float sv[256];
+     __shared__ uint32_t si[256];
+@@ -2500,7 +2596,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_dsp_mk_final(
+ extern "C" __global__ __launch_bounds__(256) void tf_dsp_mk_pick(
+     const float* __restrict__ g, uint32_t ranks, uint32_t stride, uint32_t* __restrict__ tokens, uint32_t step,
+     float* __restrict__ me, float* __restrict__ me_hist
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t best = 0u;
+     for (uint32_t r = 1u; r < ranks; ++r) {
+         float a = g[r * stride], b = g[best * stride];
+@@ -2522,7 +2618,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_dsp_mk_pick(
+ extern "C" __global__ __launch_bounds__(256) void tf_dsp_conf(
+     const uint16_t* __restrict__ hid, const float* __restrict__ me, const float* __restrict__ w, float b,
+     float* __restrict__ conf, uint32_t H
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ float sb[8];
+     uint32_t row = blockIdx.x, t = threadIdx.x;
+     float a = 0.0f;
+@@ -2543,7 +2639,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_dsp_conf(
+ // Grid (picks), 256.
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_x16_pack(
+     const float* __restrict__ xr, __half* __restrict__ x16, float* __restrict__ xscale, uint32_t K
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ float sb[8];
+     uint32_t b = blockIdx.x, tid = threadIdx.x;
+     const float* x = xr + static_cast<uint64_t>(b) * K;
+@@ -2582,7 +2678,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_xrot_pack(
+     const uint16_t* __restrict__ x, const uint16_t* __restrict__ su_sv, const ErgoTfq6Desc* __restrict__ descs,
+     const uint32_t* __restrict__ ids, const uint32_t* __restrict__ order, __half* __restrict__ x16, float* __restrict__ xscale,
+     uint32_t K, uint32_t topk
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ float sb[8];
+     uint32_t b = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+     uint32_t slot = order[b];
+@@ -2625,7 +2721,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_xrot_pack(
+ // is a multiple of 1024 and at most 8192.
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_gather_pack(
+     const float* __restrict__ src, __half* __restrict__ x16, float* __restrict__ xscale, uint32_t part, uint32_t ranks, uint32_t stride
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ float sb[8];
+     uint32_t b = blockIdx.x, tid = threadIdx.x;
+     uint32_t K = part * ranks;
+@@ -2850,7 +2946,7 @@ extern "C" __global__ __launch_bounds__(256, MINB) void NAME( \
+     const uint16_t* __restrict__ lut_f16, const ErgoTfq6Desc* __restrict__ descs, const uint4* __restrict__ tiles, \
+     const __half* __restrict__ x16, const float* __restrict__ xscale, void* __restrict__ y, \
+     uint32_t N, uint32_t K, uint32_t mode \
+-) { tfq5_mma_body<PF, LDSM>(W, scales, su_sv, lut_f16, descs, tiles, x16, xscale, y, N, K, mode); }
++) { ERGO_PDL_WAIT(); tfq5_mma_body<PF, LDSM>(W, scales, su_sv, lut_f16, descs, tiles, x16, xscale, y, N, K, mode); }
+ 
+ TF_ERGO_TFQ5_MMA(tf_ergo_tfq5_mma, false, 2, false)
+ TF_ERGO_TFQ5_MMA(tf_ergo_tfq5_mma_pf, true, 2, false)
+@@ -2876,7 +2972,7 @@ __device__ __forceinline__ void mma_s8(int32_t (&d)[4], const uint32_t (&a)[4],
+                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+ }
+ 
+-template <uint32_t RATE_X2>
++template <uint32_t RATE_X2, bool PF = false>
+ __device__ __forceinline__ void tfq6_mma_body(
+     Mma6Smem& sm, const uint32_t* __restrict__ rw, const uint16_t* __restrict__ sc_row,
+     const uint8_t* __restrict__ x_i8, const float* __restrict__ x_sc, uint32_t j0, uint32_t n, uint32_t K,
+@@ -2899,14 +2995,34 @@ __device__ __forceinline__ void tfq6_mma_body(
+         cp_async_commit();
+     };
+     stage(0u, 0u);
++    // PF: the next column block's weight words loaded while this one decodes and multiplies (the same words)
++    uint32_t nw0[8], nw1[8];
++    if constexpr (PF) {
++        const uint32_t* bwp0 = rw + warp * tw;
++        #pragma unroll
++        for (uint32_t tc8 = 0u; tc8 < 8u; ++tc8) tfq6_load_words<RATE_X2>(bwp0 + tc8 * (8u * tw), lane, nw0[tc8], nw1[tc8]);
++    }
+     for (uint32_t bc = 0u; bc < nbc; ++bc) {
+         uint32_t s = bc & 1u;
+         if (bc + 1u < nbc) stage(bc + 1u, s ^ 1u); else cp_async_commit();
+         // this warp's rows of the block, decoded while the inputs land
+         uint32_t lo[8], hi[8];
+-        const uint32_t* bwp = rw + static_cast<uint64_t>(bc) * bw + warp * tw;
+-        #pragma unroll
+-        for (uint32_t tc8 = 0u; tc8 < 8u; ++tc8) tfq6_decode_steps_i8<RATE_X2>(bwp + tc8 * (8u * tw), lane, lo[tc8], hi[tc8]);
++        if constexpr (PF) {
++            uint32_t cw0[8], cw1[8];
++            #pragma unroll
++            for (uint32_t tc8 = 0u; tc8 < 8u; ++tc8) { cw0[tc8] = nw0[tc8]; cw1[tc8] = nw1[tc8]; }
++            if (bc + 1u < nbc) {
++                const uint32_t* bwn = rw + static_cast<uint64_t>(bc + 1u) * bw + warp * tw;
++                #pragma unroll
++                for (uint32_t tc8 = 0u; tc8 < 8u; ++tc8) tfq6_load_words<RATE_X2>(bwn + tc8 * (8u * tw), lane, nw0[tc8], nw1[tc8]);
++            }
++            #pragma unroll
++            for (uint32_t tc8 = 0u; tc8 < 8u; ++tc8) tfq6_decode_words_i8<RATE_X2>(cw0[tc8], cw1[tc8], lane, lo[tc8], hi[tc8]);
++        } else {
++            const uint32_t* bwp = rw + static_cast<uint64_t>(bc) * bw + warp * tw;
++            #pragma unroll
++            for (uint32_t tc8 = 0u; tc8 < 8u; ++tc8) tfq6_decode_steps_i8<RATE_X2>(bwp + tc8 * (8u * tw), lane, lo[tc8], hi[tc8]);
++        }
+         float wsc = __half2float(*reinterpret_cast<const __half*>(sc_row + bc)) * unit;
+         cp_async_wait1();
+         __syncthreads();
+@@ -2956,7 +3072,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void tf_ergo_tfq6_mma(
+     const ErgoTfq6Desc* __restrict__ descs, const uint4* __restrict__ tiles,
+     const uint8_t* __restrict__ x_i8, const float* __restrict__ x_sc, void* __restrict__ y,
+     uint32_t N, uint32_t K, uint32_t mode
+-) {
++) { ERGO_PDL_WAIT();
+     __shared__ ergo::Mma6Smem sm;
+     uint4 tl = tiles[blockIdx.y];
+     uint32_t j0 = tl.y, n = tl.z;
+@@ -3011,11 +3127,72 @@ extern "C" __global__ __launch_bounds__(256, 2) void tf_ergo_tfq6_mma(
+     }
+ }
+ 
++// tf_ergo_tfq6_mma with the next column block's weight words loaded a block ahead (ERGO_MMA6_PF; the same sums)
++extern "C" __global__ __launch_bounds__(256, 2) void tf_ergo_tfq6_mma_pf(
++    const uint32_t* __restrict__ W, const uint16_t* __restrict__ scales, const uint16_t* __restrict__ su_sv,
++    const ErgoTfq6Desc* __restrict__ descs, const uint4* __restrict__ tiles,
++    const uint8_t* __restrict__ x_i8, const float* __restrict__ x_sc, void* __restrict__ y,
++    uint32_t N, uint32_t K, uint32_t mode
++) { ERGO_PDL_WAIT();
++    __shared__ ergo::Mma6Smem sm;
++    uint4 tl = tiles[blockIdx.y];
++    uint32_t j0 = tl.y, n = tl.z;
++    ErgoTfq6Desc d = descs[tl.x];
++    uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
++    uint32_t br = blockIdx.x, nbc = K >> 7;
++    const uint32_t* rw = W + d.word_off + static_cast<uint64_t>(br) * nbc * (256ull * d.rate_x2);
++    const uint16_t* sc_row = scales + d.sc_off + static_cast<uint64_t>(br) * nbc;
++    float acc[4][2][4];
++    #pragma unroll
++    for (uint32_t ms = 0u; ms < 4u; ++ms) {
++        #pragma unroll
++        for (uint32_t h = 0u; h < 2u; ++h) {
++            #pragma unroll
++            for (uint32_t i = 0u; i < 4u; ++i) acc[ms][h][i] = 0.0f;
++        }
++    }
++    switch (d.rate_x2) {
++        case 3u: ergo::tfq6_mma_body<3u, true>(sm, rw, sc_row, x_i8, x_sc, j0, n, K, acc); break;
++        case 4u: ergo::tfq6_mma_body<4u, true>(sm, rw, sc_row, x_i8, x_sc, j0, n, K, acc); break;
++        case 5u: ergo::tfq6_mma_body<5u, true>(sm, rw, sc_row, x_i8, x_sc, j0, n, K, acc); break;
++        case 6u: ergo::tfq6_mma_body<6u, true>(sm, rw, sc_row, x_i8, x_sc, j0, n, K, acc); break;
++        case 7u: ergo::tfq6_mma_body<7u, true>(sm, rw, sc_row, x_i8, x_sc, j0, n, K, acc); break;
++        case 8u: ergo::tfq6_mma_body<8u, true>(sm, rw, sc_row, x_i8, x_sc, j0, n, K, acc); break;
++        case 9u: ergo::tfq6_mma_body<9u, true>(sm, rw, sc_row, x_i8, x_sc, j0, n, K, acc); break;
++        case 10u: ergo::tfq6_mma_body<10u, true>(sm, rw, sc_row, x_i8, x_sc, j0, n, K, acc); break;
++        case 11u: ergo::tfq6_mma_body<11u, true>(sm, rw, sc_row, x_i8, x_sc, j0, n, K, acc); break;
++        default: ergo::tfq6_mma_body<12u, true>(sm, rw, sc_row, x_i8, x_sc, j0, n, K, acc); break;
++    }
++    // C fragments: (pick g, rows 2t, 2t+1) and (pick g + 8, ...); n-tile h holds the warp's rows 8h .. 8h + 7
++    uint32_t nms = (n + 15u) >> 4;
++    #pragma unroll
++    for (uint32_t ms = 0u; ms < 4u; ++ms) {
++        if (ms >= nms) continue;
++        uint32_t r0 = ms * 16u + g;
++        #pragma unroll
++        for (uint32_t h = 0u; h < 2u; ++h) {
++            uint32_t c0 = warp * 16u + h * 8u + 2u * t;
++            sm.u.out[r0 * 128u + c0] = acc[ms][h][0];
++            sm.u.out[r0 * 128u + c0 + 1u] = acc[ms][h][1];
++            sm.u.out[(r0 + 8u) * 128u + c0] = acc[ms][h][2];
++            sm.u.out[(r0 + 8u) * 128u + c0 + 1u] = acc[ms][h][3];
++        }
++    }
++    __syncthreads();
++    uint32_t col = br * 128u + lane * 4u;
++    for (uint32_t r = warp; r < n; r += 8u) {
++        float4 vy = *reinterpret_cast<const float4*>(sm.u.out + r * 128u + lane * 4u);
++        tfq6_fwht128_simd4(vy, lane);
++        vy = tfq6_mul_half4(vy, d.sv_off != 0xFFFFFFFFu ? su_sv + d.sv_off : nullptr, col);
++        ergo::tfq6_store(y, static_cast<uint64_t>(j0 + r) * N + col, vy, mode);
++    }
++}
++
+ // A large sum by exchange: this rank's slice of the sum from every rank's part of it (its own part in place, the
+ // others received), added in rank order as tf_ergo_sum_parts adds a gather, so the bits match. Grid (ceil(n / 256)), 256.
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_sum_xchg(
+     const float* __restrict__ own, const float* __restrict__ recv, float* __restrict__ dst, uint32_t n, uint32_t parts, uint32_t me
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t i = blockIdx.x * 256u + threadIdx.x;
+     if (i >= n) return;
+     float a = 0.0f;
+@@ -3023,11 +3200,52 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_sum_xchg(
+     dst[i] = a;
+ }
+ 
++// bf16 wire (ERGO_WIRE_BF16): the prompt's large sums and routed own-channel sums cross the network as bf16. Exact:
++// tf_ergo_residual_norm reads a sum only through bfr() (bf16 rounding), and bfr is idempotent, so rounding before
++// the wire gives the same bits after it.
++// tf_ergo_sum_xchg's sum in rank order, written as bf16. Grid (ceil(n / 256)), 256.
++extern "C" __global__ __launch_bounds__(256) void tf_ergo_sum_xchg16(
++    const float* __restrict__ own, const float* __restrict__ recv, uint16_t* __restrict__ dst, uint32_t n, uint32_t parts, uint32_t me
++) { ERGO_PDL_WAIT();
++    uint32_t i = blockIdx.x * 256u + threadIdx.x;
++    if (i >= n) return;
++    float a = 0.0f;
++    for (uint32_t p = 0u; p < parts; ++p) a += p == me ? own[i] : recv[static_cast<uint64_t>(p) * n + i];
++    dst[i] = ergo::f2bf(a);
++}
++
++// dst[r * n + i] = bf16 src[r * stride + i] as fp32 (a gather padded to `stride` a rank). Grid (ceil(n / 256), ranks), 256.
++extern "C" __global__ __launch_bounds__(256) void tf_ergo_bf2f_s(
++    const uint16_t* __restrict__ src, float* __restrict__ dst, uint32_t n, uint64_t stride
++) { ERGO_PDL_WAIT();
++    uint32_t i = blockIdx.x * 256u + threadIdx.x, r = blockIdx.y;
++    if (i >= n) return;
++    dst[static_cast<uint64_t>(r) * n + i] = ergo::bf2f(src[static_cast<uint64_t>(r) * stride + i]);
++}
++
++// dst[i] = bf16(src[i]). Grid (ceil(n / 256)), 256.
++extern "C" __global__ __launch_bounds__(256) void tf_ergo_f2bf(const float* __restrict__ src, uint16_t* __restrict__ dst, uint32_t n) { ERGO_PDL_WAIT();
++    uint32_t i = blockIdx.x * 256u + threadIdx.x;
++    if (i >= n) return;
++    dst[i] = ergo::f2bf(src[i]);
++}
++
++// tf_ergo_interleave from a bf16 gather padded to `stride` elements a rank: dst[pick, r * part + i] =
++// src[r * stride + pick * part + i]. Grid (ceil(part * ranks / 256), picks), 256.
++extern "C" __global__ __launch_bounds__(256) void tf_ergo_interleave16(
++    const uint16_t* __restrict__ src, float* __restrict__ dst, uint32_t picks, uint32_t part, uint32_t ranks, uint64_t stride
++) { ERGO_PDL_WAIT();
++    uint32_t b = blockIdx.y, i = blockIdx.x * 256u + threadIdx.x;
++    if (i >= part * ranks) return;
++    uint32_t r = i / part;
++    dst[static_cast<uint64_t>(b) * part * ranks + i] = ergo::bf2f(src[static_cast<uint64_t>(r) * stride + static_cast<uint64_t>(b) * part + (i - r * part)]);
++}
++
+ // tf_ergo_interleave with the ranks' blocks `stride` picks apart (a gather padded to stride picks a rank):
+ // dst[pick, r * part + i] = src[(r * stride + pick) * part + i]. Grid (ceil(part * ranks / 256), picks), 256.
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_interleave_s(
+     const float* __restrict__ src, float* __restrict__ dst, uint32_t picks, uint32_t part, uint32_t ranks, uint32_t stride
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t b = blockIdx.y, i = blockIdx.x * 256u + threadIdx.x;
+     if (i >= part * ranks) return;
+     uint32_t r = i / part;
+@@ -3084,7 +3302,7 @@ extern "C" __global__ __launch_bounds__(128) void tf_ergo_attn_fa(
+     const uint16_t* __restrict__ q_in, const uint16_t* __restrict__ k_cache, const uint16_t* __restrict__ v_cache,
+     const uint32_t* __restrict__ seq_lens, uint16_t* __restrict__ out,
+     uint32_t nq, uint32_t nkv, uint32_t rows, float scale, uint32_t ring, uint32_t window
+-) {
++) { ERGO_PDL_WAIT();
+     using namespace ergo_fa;
+     __shared__ alignas(16) uint16_t sk[64 * ST];
+     __shared__ alignas(16) uint16_t sv[64 * ST];
+@@ -3226,7 +3444,7 @@ extern "C" __global__ __launch_bounds__(128) void tf_ergo_attn_fa(
+ // ---- Activation gathers in fp16, exactly: each rank packs its columns of a pick with the scale of the whole row
+ // (the ranks' row maxima gathered first), so the gathered fp16 values and scales are tf_ergo_gather_pack's.
+ // mx[b] = max |src[b, 0 .. cols)|. Grid (picks), 256.
+-extern "C" __global__ __launch_bounds__(256) void tf_ergo_rowmax(const float* __restrict__ src, float* __restrict__ mx, uint32_t cols) {
++extern "C" __global__ __launch_bounds__(256) void tf_ergo_rowmax(const float* __restrict__ src, float* __restrict__ mx, uint32_t cols) { ERGO_PDL_WAIT();
+     __shared__ float sb[8];
+     const float* x = src + static_cast<uint64_t>(blockIdx.x) * cols;
+     float m = 0.0f;
+@@ -3237,7 +3455,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_rowmax(const float* __
+ // dst[b, :] = fp16(src[b, :] / s_b), s_b from the largest of the ranks' maxima (mx_all [ranks][pstride]). Grid (picks), 256.
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_pack16(
+     const float* __restrict__ src, const float* __restrict__ mx_all, __half* __restrict__ dst, uint32_t cols, uint32_t ranks, uint32_t pstride
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t b = blockIdx.x;
+     float m = 0.0f;
+     for (uint32_t r = 0u; r < ranks; ++r) m = fmaxf(m, mx_all[static_cast<uint64_t>(r) * pstride + b]);
+@@ -3250,7 +3468,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_pack16(
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_unpack16(
+     const __half* __restrict__ src, const float* __restrict__ mx_all, __half* __restrict__ x16, float* __restrict__ xscale,
+     uint32_t part, uint32_t ranks, uint32_t stride, uint32_t pstride
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t b = blockIdx.x, K = part * ranks;
+     if (threadIdx.x == 0u) {
+         float m = 0.0f;
+@@ -3269,7 +3487,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_unpack16(
+ #include <cuda_fp8.h>
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_pack8(
+     const float* __restrict__ src, const float* __restrict__ mx_all, uint8_t* __restrict__ dst, uint32_t cols, uint32_t ranks, uint32_t pstride
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t b = blockIdx.x;
+     float m = 0.0f;
+     for (uint32_t r = 0u; r < ranks; ++r) m = fmaxf(m, mx_all[static_cast<uint64_t>(r) * pstride + b]);
+@@ -3281,7 +3499,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ergo_pack8(
+ extern "C" __global__ __launch_bounds__(256) void tf_ergo_unpack8(
+     const uint8_t* __restrict__ src, const float* __restrict__ mx_all, __half* __restrict__ x16, float* __restrict__ xscale,
+     uint32_t part, uint32_t ranks, uint32_t stride, uint32_t pstride
+-) {
++) { ERGO_PDL_WAIT();
+     uint32_t b = blockIdx.x, K = part * ranks;
+     if (threadIdx.x == 0u) {
+         float m = 0.0f;
+diff --git a/zig/kernels/cuda/tfq6_common.cuh b/zig/kernels/cuda/tfq6_common.cuh
+index 246ee46b7..80eca558c 100644
+--- a/zig/kernels/cuda/tfq6_common.cuh
++++ b/zig/kernels/cuda/tfq6_common.cuh
+@@ -99,16 +99,34 @@ __device__ __forceinline__ Tfq6LaneDesc tfq6_make_lane_desc(uint32_t r2, uint32_
+ }
+ 
+ // Warp-cooperative 1..2-LDG pure-ALU zero-LUT IH-4 SWAR decode (s_lo=lane, s_hi=lane+32, 0 scatter LDGs).
++// The words a lane loads for one decode step (w1 only for rates above 32 words), so a caller can load them early.
+ template <uint32_t RATE_X2>
+-__device__ __forceinline__ void tfq6_decode_steps_i8(
+-    const uint32_t* __restrict__ tw, uint32_t lane, uint32_t& pk_lo, uint32_t& pk_hi
+-) {
++__device__ __forceinline__ void tfq6_load_words(const uint32_t* __restrict__ tw, uint32_t lane, uint32_t& w0, uint32_t& w1) {
+     using R = Tfq6RateTraits<RATE_X2>;
+-    uint32_t w0 = (R::w_tot >= 32u || lane < R::w_tot) ? __ldg(tw + lane) : 0u;
+-    uint32_t w1 = 0u;
++    w0 = (R::w_tot >= 32u || lane < R::w_tot) ? __ldg(tw + lane) : 0u;
++    w1 = 0u;
+     if constexpr (R::w_tot > 32u) {
+         if (lane < (R::w_tot - 32u)) w1 = __ldg(tw + 32u + lane);
+     }
++}
++
++template <uint32_t RATE_X2>
++__device__ __forceinline__ void tfq6_decode_words_i8(uint32_t w0, uint32_t w1, uint32_t lane, uint32_t& pk_lo, uint32_t& pk_hi);
++
++template <uint32_t RATE_X2>
++__device__ __forceinline__ void tfq6_decode_steps_i8(
++    const uint32_t* __restrict__ tw, uint32_t lane, uint32_t& pk_lo, uint32_t& pk_hi
++) {
++    uint32_t w0, w1;
++    tfq6_load_words<RATE_X2>(tw, lane, w0, w1);
++    tfq6_decode_words_i8<RATE_X2>(w0, w1, lane, pk_lo, pk_hi);
++}
++
++// tfq6_decode_steps_i8 from words already loaded (the same ALU steps)
++template <uint32_t RATE_X2>
++__device__ __forceinline__ void tfq6_decode_words_i8(uint32_t w0, uint32_t w1, uint32_t lane, uint32_t& pk_lo, uint32_t& pk_hi) {
++    using R = Tfq6RateTraits<RATE_X2>;
++    (void)w1;
+ 
+     uint32_t b_lo = 14u + (lane + 1u) * R::kS_c;
+     uint32_t widx_lo = b_lo >> 5;
+diff --git a/zig/src/families/ergo/cuda.zig b/zig/src/families/ergo/cuda.zig
+index b09efd3e5..9deb08624 100644
+--- a/zig/src/families/ergo/cuda.zig
++++ b/zig/src/families/ergo/cuda.zig
+@@ -49,6 +49,7 @@ pub const Kernels = struct {
+     attn_merge: Function,
+     router_logits: Function,
+     router_logits8: Function,
++    router_logits16: Function,
+     router_pick: Function,
+     slot_inv_rms: Function,
+     interleave: Function,
+@@ -82,6 +83,7 @@ pub const Kernels = struct {
+     tfq6_tiles: Function,
+     tfq6_ileave: Function,
+     tfq6_mma: Function,
++    tfq6_mma_pf: Function,
+     tfq6_g: Function,
+     tfq5_xrot: Function,
+     tfq5: Function,
+@@ -92,6 +94,11 @@ pub const Kernels = struct {
+     tfq5_mma_pf: Function,
+     tfq5_mma_ldsm: Function,
+     sum_xchg: Function,
++    sum_xchg16: Function,
++    residual_norm_p: Function,
++    bf2f_s: Function,
++    f2bf: Function,
++    interleave16: Function,
+     x16_pack: Function,
+     finish: Function,
+     combine: Function,
+@@ -129,6 +136,7 @@ pub const Kernels = struct {
+             .attn_merge = try mod.function("tf_ergo_attn_merge"),
+             .router_logits = try mod.function("tf_ergo_router_logits"),
+             .router_logits8 = try mod.function("tf_ergo_router_logits8"),
++            .router_logits16 = try mod.function("tf_ergo_router_logits16"),
+             .router_pick = try mod.function("tf_ergo_router_pick"),
+             .slot_inv_rms = try mod.function("tf_ergo_slot_inv_rms"),
+             .interleave = try mod.function("tf_ergo_interleave"),
+@@ -162,6 +170,7 @@ pub const Kernels = struct {
+             .tfq6_tiles = try mod.function("tf_ergo_tfq6_tiles"),
+             .tfq6_ileave = try mod.function("tf_ergo_tfq6_ileave"),
+             .tfq6_mma = try mod.function("tf_ergo_tfq6_mma"),
++            .tfq6_mma_pf = try mod.function("tf_ergo_tfq6_mma_pf"),
+             .tfq6_g = try mod.function("tf_ergo_tfq6_g"),
+             .tfq5_xrot = try mod.function("tf_ergo_tfq5_xrot"),
+             .tfq5 = try mod.function("tf_ergo_tfq5_r6"),
+@@ -172,6 +181,11 @@ pub const Kernels = struct {
+             .tfq5_mma_pf = try mod.function("tf_ergo_tfq5_mma_pf"),
+             .tfq5_mma_ldsm = try mod.function("tf_ergo_tfq5_mma_ldsm"),
+             .sum_xchg = try mod.function("tf_ergo_sum_xchg"),
++            .sum_xchg16 = try mod.function("tf_ergo_sum_xchg16"),
++            .residual_norm_p = try mod.function("tf_ergo_residual_norm_p"),
++            .bf2f_s = try mod.function("tf_ergo_bf2f_s"),
++            .f2bf = try mod.function("tf_ergo_f2bf"),
++            .interleave16 = try mod.function("tf_ergo_interleave16"),
+             .x16_pack = try mod.function("tf_ergo_x16_pack"),
+             .finish = try mod.function("tf_ergo_tfq6_finish"),
+             .combine = try mod.function("tf_ergo_expert_combine"),
+@@ -529,6 +543,28 @@ pub const Options = struct {
+     /// with emb_bcast: rank 0 owns no ids (ranks 1 .. owned the vocabulary in equal ranges), for a rank 0 whose node
+     /// also serves the others' files (its page cache churns while they load)
+     emb_skip0: bool = false,
++    /// TFQ v6 overlap path: the shared expert's sum in this many row pieces on the comm stream, each queued after
++    /// a batch's activation gather (spread over the batches) instead of all of it after the first batch; 0: as
++    /// before (the same per-element sums either way)
++    shared_pieces: u32 = 0,
++    /// prompt rows: the large sums' gathered halves and the routed own-channel sums (pp) as bf16 on the wire (exact:
++    /// the boundary reads them only bf16-rounded)
++    wire_bf16: bool = false,
++    /// the engine's kernels launched with programmatic dependent launch (each waits for its predecessor first;
++    /// the same work in the same order)
++    pdl: bool = false,
++    /// a gathered sum's rank-order add done by the boundary kernel itself (attention boundaries of calls whose sum
++    /// is one gather: decode and verify rows; the same bits)
++    fuse_norm: bool = false,
++    /// TFQ v6 tensor-core prompt experts loading the next column block's weight words a block ahead (same sums)
++    mma6_pf: bool = false,
++    /// router logits sixteen prompt rows by sixteen experts a block (the same sums)
++    router16: bool = false,
++    /// LOSSY when not q8 (testing only): the shared experts' packing; null: the dense format
++    shared_fmt: ?DenseFmt = null,
++    /// prompt rows (TFQ v6 overlap path): a chunk's attention and boundaries as two halves of rows that trade places
++    /// between compute and the network (ERGO_PP; the same kernels and per-row sums)
++    pp: bool = false,
+     /// the output head: null loads none (layer subsets), else its packing
+     head: ?DenseFmt = null,
+ };
+@@ -597,6 +633,14 @@ pub const Engine = struct {
+     /// shared_early: the shared expert's output ready (main stream) and its sum done (comm stream)
+     ev_sh0: ?cuda.Event = null,
+     ev_sh1: ?cuda.Event = null,
++    /// pp: events (wo A, wo B, sum A, sum B, experts done, tail A, tail B) and whether half B's boundary of the
++    /// layer before is still to come (its tail gather in flight)
++    pp_ev: [7]?cuda.Event = @splat(null),
++    pp_pending: bool = false,
++    /// pp: the overlap path leaves the routed sums' gather and the boundary to layerPP
++    pp_tail: bool = false,
++    /// wire_bf16: staging a stream (main, second): this rank's bf16 slice, then everyone's padded slices
++    w16: [2]?DeviceBuffer = .{ null, null },
+     sh_pending: bool = false,
+     /// gsq_async: the third stream, the second batch-sums buffer, the gathered square sums [2][ranks][picks],
+     /// events (split_pre done, gather done) a slot
+@@ -677,13 +721,17 @@ pub const Engine = struct {
+     }
+ 
+     fn mat(e: *Engine, store: *const files.Store, ent: files.Entry, transposed: bool, n0: usize, n: usize, k0: usize, k: usize) !Mat {
++        return e.matFmt(store, ent, transposed, n0, n, k0, k, e.o.fmt);
++    }
++
++    fn matFmt(e: *Engine, store: *const files.Store, ent: files.Entry, transposed: bool, n0: usize, n: usize, k0: usize, k: usize, fmt: DenseFmt) !Mat {
+         // only the stored rows this slice needs: its output rows, or its input rows of a transposed tensor
+         const cols: usize = @intCast(ent.shape[1]);
+         const src = if (transposed) try store.readBf16Rows(e.gpa, ent, cols, k0, k) else try store.readBf16Rows(e.gpa, ent, cols, n0, n);
+         defer e.gpa.free(src);
+         const w = if (transposed) try effective(e.gpa, src, cols, true, n0, n, 0, k) else try effective(e.gpa, src, cols, false, 0, n, k0, k);
+         defer e.gpa.free(w);
+-        const m = try uploadMat(e.d, e.gpa, e.o.fmt, w, n, k);
++        const m = try uploadMat(e.d, e.gpa, fmt, w, n, k);
+         e.bytes += m.buf.len;
+         return m;
+     }
+@@ -802,8 +850,8 @@ pub const Engine = struct {
+             .router = try DeviceBuffer.fromHost(e.d, std.mem.sliceAsBytes(gate_t)),
+             .bias = try e.f32Buf(store, try store.layerEntry(li, "feed_forward.router_bias")),
+             .exp_norm = try DeviceBuffer.fromHost(e.d, std.mem.sliceAsBytes(en)),
+-            .shared_up = try e.mat(store, su_e, true, t.s0, t.localShared(), 0, H),
+-            .shared_down = try e.mat(store, sd_e, true, 0, H, t.s0, t.localShared()),
++            .shared_up = try e.matFmt(store, su_e, true, t.s0, t.localShared(), 0, H, e.o.shared_fmt orelse e.o.fmt),
++            .shared_down = try e.matFmt(store, sd_e, true, 0, H, t.s0, t.localShared(), e.o.shared_fmt orelse e.o.fmt),
+             .shared_norm = try e.f32Buf(store, try store.layerEntry(li, "feed_forward.shared_expert_output_norm.scale")),
+             .words = words,
+             .scales = scales,
+@@ -1040,7 +1088,35 @@ pub const Engine = struct {
+             e.ev_sh0 = try cuda.Event.init(d, false);
+             e.ev_sh1 = try cuda.Event.init(d, false);
+             e.bytes += e.ov_a.?.len + e.ov_g.?.len;
++            if (o.gsq_async) {
++                // a batch's square sums gathered on a third stream, its sums added after the next batch's down
++                e.stream3 = try cuda.Stream.init(d, false);
++                e.sp_b2 = try DeviceBuffer.alloc(d, @intCast(P2 * (@as(u64, c.hidden / o.world) + 1) * 4));
++                e.gsq_g = try DeviceBuffer.alloc(d, @intCast(2 * @as(u64, o.world) * P2 * 4));
++                for (0..2) |i| {
++                    e.ev_p[i] = try cuda.Event.init(d, false);
++                    e.ev_q[i] = try cuda.Event.init(d, false);
++                }
++                e.bytes += e.sp_b2.?.len + e.gsq_g.?.len;
++            }
++        }
++        if (o.wire_bf16 and comm != null and o.world == 4) {
++            // the largest sum a call makes (R * H floats) a quarter a rank, in bf16, own slice + every rank's; the
++            // second stream's also holds pp's two half-row tail gathers (two slots of half that). With pp the main
++            // stream's sums (layer 0's) stay fp32 (exact either way): no main-stream buffer.
++            const st: usize = @max(R * H / 4, 512 << 10) + 64;
++            const st_h: usize = @max(R * H / 8, 512 << 10) + 64;
++            const n2: usize = @max((1 + 4) * st, 2 * (1 + 4) * st_h) * 2;
++            if (!o.pp) {
++                e.w16[0] = try DeviceBuffer.alloc(d, (1 + 4) * st * 2);
++                e.bytes += e.w16[0].?.len;
++            }
++            e.w16[1] = try DeviceBuffer.alloc(d, n2);
++            e.bytes += e.w16[1].?.len;
+         }
++        if (o.pp and e.ov6 != 0) for (&e.pp_ev) |*ev| {
++            ev.* = try cuda.Event.init(d, false);
++        };
+         // shared_ovl / attn_overlap without the TFQ5 overlap path (TFQ v6): the second stream and its events alone
+         if ((o.shared_ovl or o.attn_overlap) and o.expert_split and comm != null and e.stream2 == null) {
+             e.stream2 = try cuda.Stream.init(d, false);
+@@ -1143,12 +1219,11 @@ pub const Engine = struct {
+     }
+ 
+     pub fn go(e: *Engine, f: Function, gx: usize, gy: usize, block: u32, a: *launch.Args) !void {
+-        try launch.launch(f, .{ .grid = .{ .x = @intCast(gx), .y = @intCast(gy), .z = 1 }, .block = .{ .x = block, .y = 1, .z = 1 } }, e.stream, a);
++        try launch.launch(f, .{ .grid = .{ .x = @intCast(gx), .y = @intCast(gy), .z = 1 }, .block = .{ .x = block, .y = 1, .z = 1 }, .pdl = e.o.pdl }, e.stream, a);
+     }
+ 
+     fn goOn(e: *Engine, st: cuda.Stream, f: Function, gx: usize, gy: usize, block: u32, a: *launch.Args) !void {
+-        _ = e;
+-        try launch.launch(f, .{ .grid = .{ .x = @intCast(gx), .y = @intCast(gy), .z = 1 }, .block = .{ .x = block, .y = 1, .z = 1 } }, st, a);
++        try launch.launch(f, .{ .grid = .{ .x = @intCast(gx), .y = @intCast(gy), .z = 1 }, .block = .{ .x = block, .y = 1, .z = 1 }, .pdl = e.o.pdl }, st, a);
+     }
+ 
+     pub fn qmv(e: *Engine, m: Mat, x: u64, y: u64, rows: u32, ldx: u32, ldy: u32, mode: u32) !void {
+@@ -1379,7 +1454,7 @@ pub const Engine = struct {
+                 a.add(N);
+                 a.add(Kx);
+                 a.add(mode);
+-                try e.go(e.k.tfq6_mma, N / 128, t64.?[1], 256, &a);
++                try e.go(if (e.o.mma6_pf) e.k.tfq6_mma_pf else e.k.tfq6_mma, N / 128, t64.?[1], 256, &a);
+             } else if (order != null) {
+                 var a: launch.Args = .{};
+                 a.add(m.words.ptr);
+@@ -1728,6 +1803,11 @@ pub const Engine = struct {
+             try e.qmv(m.shared_down, e.act.ptr, e.part.ptr, rows, m.shared_up.n, H, 0);
+             try e.ev_sh0.?.record(e.stream);
+         }
++        // shared_pieces: the shared sum in row pieces spread over the batches' gathers (each piece's sums are the
++        // whole sum's per-element sums); piece k follows batch floor((k + 1) * nb / pieces) - 1's gather
++        var pieces: u32 = e.o.shared_pieces;
++        if (pieces > 0 and (nb == 0 or rows % (pieces * e.t.ranks) != 0 or !e.xchgApplies(n / pieces))) pieces = 1;
++        var next_piece: u32 = 0;
+         var b: usize = 0;
+         while (b <= nb) : (b += 1) {
+             if (b < nb) {
+@@ -1737,14 +1817,25 @@ pub const Engine = struct {
+                 try s2.wait(e.ev_a[@intCast(s)].?);
+                 try e.comm.?.allGather(e.ov_a.?.ptr + s * e.ov6 * 4, e.ov_g.?.ptr + s * e.t.ranks * e.ov6 * 4, e.ov6, .f32, s2.handle);
+                 try e.ev_b[@intCast(s)].?.record(s2);
+-                if (b == 0 and e.sh_pending) {
++                if (e.sh_pending and pieces == 0 and b == 0) {
+                     try s2.wait(e.ev_sh0.?);
+                     _ = try e.sumXchgOn(s2, e.attn_parts.ptr, e.part.ptr, e.branch.ptr + @as(u64, n) * 4, n);
+                     try e.ev_sh1.?.record(s2);
+                 }
++                if (e.sh_pending and pieces > 0) {
++                    if (next_piece == 0) try s2.wait(e.ev_sh0.?);
++                    while (next_piece < pieces and (b + 1) * pieces >= (@as(usize, next_piece) + 1) * nb) : (next_piece += 1) {
++                        const pn: usize = n / pieces;
++                        const off: u64 = @as(u64, next_piece) * pn * 4;
++                        _ = try e.sumXchgOn(s2, e.attn_parts.ptr + off, e.part.ptr + off, e.branch.ptr + @as(u64, n) * 4 + off, pn);
++                    }
++                    if (next_piece == pieces) try e.ev_sh1.?.record(s2);
++                }
+             }
+             if (b > 0) try e.ovDown6(m, b - 1, rows);
+         }
++        if (e.stream3 != null and e.o.gsq_async and nb > 0) try e.ovAccum(nb - 1, rows);
++        if (e.pp_tail) return;
+         try e.ovTail(m, rows);
+     }
+ 
+@@ -1761,7 +1852,7 @@ pub const Engine = struct {
+         a.add(if (is_up) e.mq else e.hq);
+         a.add(Kx);
+         a.add(@as(u32, if (is_up) 2 else 0));
+-        try e.go(e.k.tfq6_mma, (if (is_up) e.mq else e.hq) / 128, b64[1], 256, &a);
++        try e.go(if (e.o.mma6_pf) e.k.tfq6_mma_pf else e.k.tfq6_mma, (if (is_up) e.mq else e.hq) / 128, b64[1], 256, &a);
+     }
+ 
+     fn ovUp6(e: *Engine, m: *const Moe, bi: usize) !void {
+@@ -1810,6 +1901,29 @@ pub const Engine = struct {
+             try e.go(e.k.tfq6_ileave, (c.moe_inter / 4 + 255) / 256, np, 256, &a);
+         }
+         try e.mma6(m, false, e.batches64.items[bi], c.moe_inter);
++        if (e.stream3 != null and e.o.gsq_async) {
++            // gsq_async: the previous batch's sums (its square sums gathered meanwhile), then this batch's on the
++            // third stream (the same sums in the same order)
++            if (bi > 0) try e.ovAccum(bi - 1, rows);
++            const sb = if (s == 0) sp_b else e.sp_b2.?.ptr;
++            var a: launch.Args = .{};
++            a.add(e.y.ptr);
++            a.add(e.ids.ptr);
++            a.add(order_ptr);
++            a.add(m.exp_norm.ptr);
++            a.add(sb);
++            a.add(sb + @as(u64, np) * e.hq * 4);
++            a.add(e.hq);
++            a.add(@as(u32, 0));
++            try e.go(e.k.split_pre, np, 1, 1024, &a);
++            const s3 = e.stream3.?;
++            try e.ev_p[@intCast(s)].?.record(e.stream);
++            try s3.wait(e.ev_p[@intCast(s)].?);
++            const pmax: u64 = e.gsq_g.?.len / (2 * 4 * @as(u64, e.t.ranks));
++            try e.comm.?.allGather(sb + @as(u64, np) * e.hq * 4, e.gsq_g.?.ptr + s * e.t.ranks * pmax * 4, np, .f32, s3.handle);
++            try e.ev_q[@intCast(s)].?.record(s3);
++            return;
++        }
+         {
+             var a: launch.Args = .{};
+             a.add(e.y.ptr);
+@@ -2157,6 +2271,28 @@ pub const Engine = struct {
+                 try cm.exchange(src + @as(u64, peer) * slice * 4, recv + @as(u64, peer) * slice * 4, slice, .f32, peer, stream.handle);
+             }
+         }
++        if (e.w16Buf(stream)) |wb| {
++            // wire_bf16: the slice's sum rounded to bf16 (what the boundary reads), gathered padded past the small
++            // path (every gather of a stream on NCCL, in order), widened back to fp32
++            const stride: u64 = w16Stride(slice);
++            if (wb.len < (1 + @as(u64, w)) * stride * 2) return error.ErgoWireBuffers;
++            var a: launch.Args = .{};
++            a.add(src + @as(u64, me) * slice * 4);
++            a.add(recv);
++            a.add(wb.ptr);
++            a.add(@as(u32, @intCast(slice)));
++            a.add(w);
++            a.add(me);
++            try launch.launch(e.k.sum_xchg16, .{ .grid = .{ .x = @intCast((slice + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, stream, &a);
++            try cm.allGather(wb.ptr, wb.ptr + stride * 2, @intCast(stride), .bf16, stream.handle);
++            var b: launch.Args = .{};
++            b.add(wb.ptr + stride * 2);
++            b.add(dst);
++            b.add(@as(u32, @intCast(slice)));
++            b.add(stride);
++            try launch.launch(e.k.bf2f_s, .{ .grid = .{ .x = @intCast((slice + 255) / 256), .y = w, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, stream, &b);
++            return true;
++        }
+         const mine = dst + @as(u64, me) * slice * 4;
+         var a: launch.Args = .{};
+         a.add(src + @as(u64, me) * slice * 4);
+@@ -2170,6 +2306,29 @@ pub const Engine = struct {
+         return true;
+     }
+ 
++    /// wire_bf16: a gather's elements a rank, past the small path's largest message (1 MiB) so it goes by NCCL
++    fn w16Stride(n: u64) u64 {
++        return @max(n, 512 << 10) + 64;
++    }
++
++    fn w16Buf(e: *const Engine, stream: cuda.Stream) ?DeviceBuffer {
++        if (!e.o.wire_bf16 or !e.o.prompt) return null;
++        return if (stream.handle == e.stream.handle) e.w16[0] else if (e.stream2 != null and stream.handle == e.stream2.?.handle) e.w16[1] else null;
++    }
++
++    /// fuse_norm: a sum the reduce would take as one gather then sum_parts, gathered here; its gather's address
++    /// (the boundary adds the parts), or null when the reduce takes another way (the caller reduces as before)
++    fn reduceGathered(e: *Engine, count: usize) !?u64 {
++        if (!e.o.fuse_norm or e.c.hidden != 8192 or e.xlog != null) return null;
++        const cm = e.comm orelse return null;
++        const gp: u64 = if (e.gath) |gb| gb.ptr else if (e.o.gather_reduce and e.sp_g != null) e.sp_g.?.ptr else return null;
++        if (e.xchgApplies(count) and e.sp_g != null) return null;
++        const piece = e.o.wire_bytes / 4;
++        if (piece != 0 and count > piece) return null;
++        try cm.allGather(e.part.ptr, gp, count, .f32, e.stream.handle);
++        return gp;
++    }
++
+     fn reduce(e: *Engine, count: usize) !void {
+         var src = e.part.ptr;
+         var parts: u32 = 1;
+@@ -2572,6 +2731,240 @@ pub const Engine = struct {
+     /// Runs `rows` tokens at positions pos0 .. through every loaded layer. `emb_rows` is fp32 [rows, hidden].
+     /// `tap`, when given, receives the residual after each layer ([layers][rows][hidden]) and `tap_ids` the
+     /// router's picks ([layers][rows][topk]); both make the call synchronous.
++    /// pp: rows [r0, r0 + nr) of a layer's attention: qkv, q/k norms and RoPE (writing their K/V), flash attention,
++    /// output projection into part (the same kernels as the whole call, rows independent)
++    fn ppAttn(e: *Engine, L: *const Layer, li: usize, r0: u32, nr: u32) !void {
++        const c = &e.c;
++        const t = e.t;
++        const H: u32 = c.hidden;
++        const hd: u32 = c.head_dim;
++        const ql: u32 = t.localQ();
++        const kvl: u32 = t.localKv();
++        const local = !c.isGlobal(li);
++        const qkv_w: u32 = (ql + 2 * kvl) * hd;
++        try e.qmv(L.wqkv, e.normed.ptr + @as(u64, r0) * H * 2, e.qkv.ptr + @as(u64, r0) * qkv_w * 2, nr, H, qkv_w, 1);
++        {
++            var a: launch.Args = .{};
++            a.add(e.qkv.ptr + @as(u64, r0) * qkv_w * 2);
++            a.add(L.q_norm.ptr);
++            a.add(L.k_norm.ptr);
++            a.add(e.rope.ptr + @as(u64, r0) * (hd / 2) * 8);
++            a.add(e.slots.ptr + @as(u64, r0) * 4);
++            a.add(e.q.ptr + @as(u64, r0) * ql * hd * 2);
++            a.add(L.k_cache.ptr);
++            a.add(L.v_cache.ptr);
++            a.add(ql);
++            a.add(kvl);
++            a.add(hd);
++            a.add(@as(u32, @intFromBool(local)));
++            a.add(L.ring);
++            a.add(c.eps);
++            try e.go(e.k.qk, ql + kvl, nr, 32, &a);
++        }
++        {
++            const scale = @as(f32, 1.0) / @sqrt(@as(f32, @floatFromInt(hd)));
++            var a: launch.Args = .{};
++            a.add(e.q.ptr + @as(u64, r0) * ql * hd * 2);
++            a.add(L.k_cache.ptr);
++            a.add(L.v_cache.ptr);
++            a.add(e.seq.ptr + @as(u64, r0) * 4);
++            a.add(e.attn_o.ptr + @as(u64, r0) * ql * hd * 2);
++            a.add(ql);
++            a.add(kvl);
++            a.add(nr);
++            a.add(scale);
++            a.add(L.ring);
++            a.add(@as(u32, if (local) c.swa_window else 0));
++            try e.go(e.k.attn_fa, kvl, (nr + 7) / 8, 128, &a);
++        }
++        try e.qmv(L.wo, e.attn_o.ptr + @as(u64, r0) * ql * hd * 2, e.part.ptr + @as(u64, r0) * H * 4, nr, ql * hd, H, 0);
++    }
++
++    /// pp: the boundary of rows [r0, r0 + nr) of a `rows`-row call (residual_norm over those rows; the shared sum's
++    /// rows sit `rows` rows after the routed ones in branch)
++    fn ppBoundary(e: *Engine, r0: u32, nr: u32, rows: u32, shared_scale: ?DeviceBuffer, post_w: DeviceBuffer, gates: DeviceBuffer, next_w: DeviceBuffer) !void {
++        const H = e.c.hidden;
++        var a: launch.Args = .{};
++        a.add(e.branch.ptr + @as(u64, r0) * H * 4);
++        a.add(e.branch.ptr + (@as(u64, rows) + r0) * H * 4);
++        a.add(if (shared_scale) |s| s.ptr else post_w.ptr);
++        a.add(post_w.ptr);
++        a.add(gates.ptr);
++        a.add(next_w.ptr);
++        a.add(e.residual.ptr + @as(u64, r0) * H * 4);
++        a.add(e.normed.ptr + @as(u64, r0) * H * 2);
++        a.add(H);
++        a.add(@as(u32, @intFromBool(shared_scale != null)));
++        a.add(@as(u32, 1));
++        a.add(e.c.eps);
++        try e.go(e.k.residual_norm, nr, 1, 1024, &a);
++    }
++
++    /// pp: rows [r0, r0 + nr)'s router logits and picks
++    fn ppRouter(e: *Engine, m: *const Moe, r0: u32, nr: u32) !void {
++        const c = &e.c;
++        const H: u32 = c.hidden;
++        {
++            var a: launch.Args = .{};
++            a.add(e.normed.ptr + @as(u64, r0) * H * 2);
++            a.add(m.router.ptr);
++            a.add(m.bias.ptr);
++            a.add(e.rt.ptr + @as(u64, r0) * 2 * c.experts * 4);
++            a.add(H);
++            a.add(c.experts);
++            if (e.o.router16 and nr > 16 and H % 1024 == 0) {
++                a.add(nr);
++                try e.go(e.k.router_logits16, (c.experts + 15) / 16, (nr + 15) / 16, 512, &a);
++            } else if (e.o.router8 and nr > 8 and H % 1024 == 0) {
++                a.add(nr);
++                try e.go(e.k.router_logits8, (c.experts + 7) / 8, (nr + 7) / 8, 256, &a);
++            } else try e.go(e.k.router_logits, (c.experts + 7) / 8, nr, 256, &a);
++        }
++        {
++            var a: launch.Args = .{};
++            a.add(e.rt.ptr + @as(u64, r0) * 2 * c.experts * 4);
++            a.add(e.ids.ptr + @as(u64, r0) * c.topk * 4);
++            a.add(e.wts.ptr + @as(u64, r0) * c.topk * 4);
++            a.add(c.experts);
++            a.add(c.topk);
++            a.add(c.routed_scale);
++            try e.go(e.k.router_pick, nr, 1, 256, &a);
++        }
++    }
++
++    /// pp: the DSpark features of rows [r0, r0 + nr) after layer li (when li is a target layer)
++    fn ppAux(e: *Engine, li: usize, r0: u32, nr: u32) !void {
++        const ac = e.aux_cap orelse return;
++        const H: u32 = e.c.hidden;
++        for (aux_layers, 0..) |al, slot| if (al == li) {
++            var a: launch.Args = .{};
++            a.add(e.residual.ptr + @as(u64, r0) * H * 4);
++            a.add(ac.ptr + @as(u64, r0) * aux_layers.len * H * 2);
++            a.add(H);
++            a.add(@as(u32, @intCast(slot)));
++            a.add(@as(u32, aux_layers.len));
++            try e.go(e.k.dsp_aux, H / 256, nr, 256, &a);
++        };
++    }
++
++    /// pp: a half's gathered own-channel routed sums side by side into branch (fp32 or the bf16 wire's)
++    fn ppTailInterleave(e: *Engine, half: u32, h: u32, rows: u32) !void {
++        const H: u32 = e.c.hidden;
++        const w = e.t.ranks;
++        const r0: u32 = if (half == 0) 0 else h;
++        const nr: u32 = if (half == 0) h else rows - h;
++        if (e.w16Buf(e.stream2.?)) |wb| {
++            const stride = w16Stride(@as(u64, h) * e.hq);
++            const slot: u64 = (1 + @as(u64, w)) * stride * 2;
++            const st_h = w16Stride(@as(u64, nr) * e.hq);
++            var a: launch.Args = .{};
++            a.add(wb.ptr + half * slot + st_h * 2);
++            a.add(e.branch.ptr + @as(u64, r0) * H * 4);
++            a.add(nr);
++            a.add(e.hq);
++            a.add(w);
++            a.add(st_h);
++            try e.go(e.k.interleave16, (H + 255) / 256, nr, 256, &a);
++            return;
++        }
++        var a: launch.Args = .{};
++        a.add(e.sp_g.?.ptr + @as(u64, w) * r0 * e.hq * 4);
++        a.add(e.branch.ptr + @as(u64, r0) * H * 4);
++        a.add(nr);
++        a.add(e.hq);
++        a.add(w);
++        try e.go(e.k.interleave, (H + 255) / 256, nr, 256, &a);
++    }
++
++    /// pp: half B's routed sum (its gather) and boundary of layer li, still owed
++    fn ppResolve(e: *Engine, li: usize, rows: u32) !void {
++        const h: u32 = rows / 2;
++        const L = &e.layers[li];
++        const m = &L.moe.?;
++        const next_w = if (li + 1 < e.layers.len) e.layers[li + 1].attn_norm else e.final_norm;
++        try e.stream.wait(e.pp_ev[6].?);
++        try e.ppTailInterleave(1, h, rows);
++        try e.ppBoundary(h, rows - h, rows, m.shared_norm, L.post_ffn_norm, L.ffn_gates, next_w);
++        try e.ppAux(li, h, rows - h);
++        e.pp_pending = false;
++    }
++
++    /// pp: one MoE layer of prompt rows as halves A = [0, h) and B = [h, rows): A's attention, its sum on the comm
++    /// stream under B's attention (and B's boundary of the layer before), the boundaries and routers a half at a
++    /// time, the experts on all rows as before, then the routed sums' gather a half at a time: A's boundary computes
++    /// while B's gather is on the wire (B's boundary comes with the next layer's). Same kernels, same per-row sums.
++    fn layerPP(e: *Engine, L: *const Layer, li: usize, rows: u32) !void {
++        const c = &e.c;
++        const H: u32 = c.hidden;
++        const h: u32 = rows / 2;
++        const w = e.t.ranks;
++        const s2 = e.stream2.?;
++        const m = &L.moe.?;
++        const ev = &e.pp_ev;
++        const next_w = if (li + 1 < e.layers.len) e.layers[li + 1].attn_norm else e.final_norm;
++        // A's attention; its sum on the comm stream
++        try e.ppAttn(L, li, 0, h);
++        try ev[0].?.record(e.stream);
++        try s2.wait(ev[0].?);
++        _ = try e.sumXchgOn(s2, e.sp_g.?.ptr, e.part.ptr, e.branch.ptr, @as(usize, h) * H);
++        try ev[2].?.record(s2);
++        // B's boundary of the layer before (its gather done), then B's attention; its sum after A's
++        if (e.pp_pending) try e.ppResolve(li - 1, rows);
++        try e.ppAttn(L, li, h, rows - h);
++        try ev[1].?.record(e.stream);
++        try s2.wait(ev[1].?);
++        _ = try e.sumXchgOn(s2, e.sp_g.?.ptr + @as(u64, h) * H * 4, e.part.ptr + @as(u64, h) * H * 4, e.branch.ptr + @as(u64, h) * H * 4, @as(usize, rows - h) * H);
++        try ev[3].?.record(s2);
++        // boundaries and routers a half at a time
++        try e.stream.wait(ev[2].?);
++        try e.ppBoundary(0, h, rows, null, L.post_attn_norm, L.attn_gates, L.ffn_norm);
++        try e.ppRouter(m, 0, h);
++        try e.stream.wait(ev[3].?);
++        try e.ppBoundary(h, rows - h, rows, null, L.post_attn_norm, L.attn_gates, L.ffn_norm);
++        try e.ppRouter(m, h, rows - h);
++        // the routed experts on every row, as the overlap path runs them (its tail held back)
++        try e.buildTiles(m, rows);
++        e.pp_tail = true;
++        defer e.pp_tail = false;
++        try e.expertsSplitPromptOverlap6(m, rows);
++        if (!e.sh_pending) return error.ErgoPpShared;
++        // the routed sums' own channels gathered a half at a time on the comm stream
++        try ev[4].?.record(e.stream);
++        try s2.wait(ev[4].?);
++        const tw = e.w16Buf(s2);
++        if (tw) |wb| {
++            // bf16 wire: each half's own channels rounded to bf16 on the second stream, gathered padded
++            inline for (.{ 0, 1 }) |half| {
++                const r0: u64 = if (half == 0) 0 else h;
++                const nr: u64 = if (half == 0) h else rows - h;
++                const cnt: u64 = nr * e.hq;
++                const stride = w16Stride(cnt);
++                const slot: u64 = (1 + @as(u64, w)) * stride * 2;
++                if (wb.len < 2 * slot) return error.ErgoWireBuffers;
++                const base = wb.ptr + half * slot;
++                var a: launch.Args = .{};
++                a.add(e.sp_c.?.ptr + r0 * e.hq * 4);
++                a.add(base);
++                a.add(@as(u32, @intCast(cnt)));
++                try launch.launch(e.k.f2bf, .{ .grid = .{ .x = @intCast((cnt + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s2, &a);
++                try e.comm.?.allGather(base, base + stride * 2, @intCast(stride), .bf16, s2.handle);
++                try ev[5 + half].?.record(s2);
++            }
++        } else {
++            try e.comm.?.allGather(e.sp_c.?.ptr, e.sp_g.?.ptr, @as(usize, h) * e.hq, .f32, s2.handle);
++            try ev[5].?.record(s2);
++            try e.comm.?.allGather(e.sp_c.?.ptr + @as(u64, h) * e.hq * 4, e.sp_g.?.ptr + @as(u64, w) * h * e.hq * 4, @as(usize, rows - h) * e.hq, .f32, s2.handle);
++            try ev[6].?.record(s2);
++        }
++        try e.stream.wait(ev[5].?);
++        try e.ppTailInterleave(0, h, rows);
++        e.sh_pending = false;
++        try e.stream.wait(e.ev_sh1.?);
++        try e.ppBoundary(0, h, rows, m.shared_norm, L.post_ffn_norm, L.ffn_gates, next_w);
++        try e.ppAux(li, 0, h);
++        e.pp_pending = true;
++    }
++
+     pub fn forward(e: *Engine, emb_rows: []const f32, pos0: u32, rows: u32, tap: ?[]f32, tap_ids: ?[]u32) !void {
+         const c = &e.c;
+         const t = e.t;
+@@ -2619,7 +3012,15 @@ pub const Engine = struct {
+         }
+         var t0: u64 = if (e.o.profile) tp.sock.nowNs() else 0;
+         const row_bytes: u64 = @as(u64, rows) * H * 4;
++        // pp: prompt rows as two halves trading places between compute and the network (MoE layers)
++        const pp_on = e.o.pp and e.pp_ev[0] != null and (e.o.prompt or rows > 1) and !e.exactRows(rows) and e.o.expert_split and e.ov6 != 0 and e.tiles64 != null and e.o.split_own_sum and e.stream2 != null and e.xlog == null and !e.o.profile and tap == null and tap_ids == null and rows % 16 == 0 and e.xchgApplies(@as(usize, rows / 2) * H) and e.o.attn_fa and hd == 128 and ql == 8 * kvl and !use_graph;
++        e.pp_pending = false;
+         for (e.layers, 0..) |*L, li| {
++            if (pp_on and L.moe != null) {
++                try e.layerPP(L, li, rows);
++                continue;
++            }
++            if (e.pp_pending) try e.ppResolve(li - 1, rows);
+             const local = !c.isGlobal(li);
+             try e.qmv(L.wqkv, e.normed.ptr, e.qkv.ptr, rows, H, (ql + 2 * kvl) * hd, 1);
+             try e.mark(0, &t0);
+@@ -2724,6 +3125,7 @@ pub const Engine = struct {
+                 try e.go(e.k.attn, ql, rows, 128, &a);
+             }
+             try e.mark(1, &t0);
++            attn_b: {
+             if (ao) {
+                 const off: u64 = @as(u64, half) * H * 4;
+                 try e.qmv(L.wo, e.attn_o.ptr + @as(u64, half) * ql * hd * 2, e.part.ptr + off, rows - half, ql * hd, H, 0);
+@@ -2732,11 +3134,28 @@ pub const Engine = struct {
+             } else {
+                 try e.qmv(L.wo, e.attn_o.ptr, e.part.ptr, rows, ql * hd, H, 0);
+                 try e.mark(2, &t0);
++                if (try e.reduceGathered(@as(usize, rows) * H)) |gp| {
++                    var a: launch.Args = .{};
++                    a.add(gp);
++                    a.add(@as(u64, rows) * H);
++                    a.add(e.t.ranks);
++                    a.add(L.post_attn_norm.ptr);
++                    a.add(L.attn_gates.ptr);
++                    a.add(L.ffn_norm.ptr);
++                    a.add(e.residual.ptr);
++                    a.add(e.normed.ptr);
++                    a.add(H);
++                    a.add(c.eps);
++                    try e.go(e.k.residual_norm_p, rows, 1, 1024, &a);
++                    try e.mark(4, &t0);
++                    break :attn_b;
++                }
+                 try e.reduce(@as(usize, rows) * H);
+             }
+             try e.mark(3, &t0);
+             try e.boundary(rows, null, L.post_attn_norm, L.attn_gates, L.ffn_norm);
+             try e.mark(4, &t0);
++            }
+             const next_w = if (li + 1 < e.layers.len) e.layers[li + 1].attn_norm else e.final_norm;
+             if (L.dense) |dn| {
+                 try e.qmv(dn.up, e.normed.ptr, e.act.ptr, rows, H, dn.up.n, 2);
+@@ -2758,7 +3177,10 @@ pub const Engine = struct {
+                     a.add(e.rt.ptr);
+                     a.add(H);
+                     a.add(c.experts);
+-                    if (e.o.router8 and rows > 8 and H % 1024 == 0) {
++                    if (e.o.router16 and rows > 16 and H % 1024 == 0) {
++                        a.add(rows);
++                        try e.go(e.k.router_logits16, (c.experts + 15) / 16, (rows + 15) / 16, 512, &a);
++                    } else if (e.o.router8 and rows > 8 and H % 1024 == 0) {
+                         a.add(rows);
+                         try e.go(e.k.router_logits8, (c.experts + 7) / 8, (rows + 7) / 8, 256, &a);
+                     } else try e.go(e.k.router_logits, (c.experts + 7) / 8, rows, 256, &a);
+@@ -2862,6 +3284,7 @@ pub const Engine = struct {
+                 try e.residual.download(0, std.mem.sliceAsBytes(tb[li * @as(usize, rows) * H ..][0 .. @as(usize, rows) * H]));
+             }
+         }
++        if (e.pp_pending) try e.ppResolve(e.layers.len - 1, rows);
+         if (use_graph) {
+             var g = try cuda.graph.endCapture(e.stream);
+             defer g.deinit();
+@@ -3040,6 +3463,8 @@ pub const Engine = struct {
+         if (e.ev_sh0) |*x| x.deinit();
+         if (e.ev_sh1) |*x| x.deinit();
+         for (&e.ev_p) |*o| if (o.*) |*x| x.deinit();
++        for (&e.pp_ev) |*o| if (o.*) |*x| x.deinit();
++        for (&e.w16) |*o| if (o.*) |*x| x.free();
+         for (&e.ev_q) |*o| if (o.*) |*x| x.deinit();
+         if (e.stream3) |*s3| s3.deinit();
+         if (e.sp_b2) |*x| x.free();
+diff --git a/zig/tests/cuda/ergo_main.zig b/zig/tests/cuda/ergo_main.zig
+index e009f8480..080018016 100644
+--- a/zig/tests/cuda/ergo_main.zig
++++ b/zig/tests/cuda/ergo_main.zig
+@@ -157,6 +157,22 @@ const SpecRound = struct {
+     verify_ns: u64 = 0,
+ };
+ 
++fn adaptInit() void {
++    if (adapt_init) return;
++    adapt_init = true;
++    adapt.on = true;
++    // serve: the list's first value
++    if (env("ERGO_SPEC_ADAPT")) |al| adapt_run = !std.mem.startsWith(u8, al, "0");
++    adapt.min_rows = envU("ERGO_SPEC_ADAPT_MIN", 1);
++    if (env("ERGO_SPEC_COST")) |cl| {
++        var it = std.mem.tokenizeScalar(u8, cl, ',');
++        var i: usize = 1;
++        while (it.next()) |tk| : (i += 1) if (i <= ergo.dspark.block) {
++            adapt.cost[i] = std.fmt.parseFloat(f64, tk) catch adapt.cost[i];
++        };
++    }
++}
++
+ /// One speculative round from `anchor` at `pos`: the draft proposes a block, the target verifies `rows_cfg` rows
+ /// of it (or the leading confident ones with ERGO_SPEC_CONF) in one call whose rows are each the bits one-row
+ /// decoding gives. The caller adds the rows it keeps to the draft's context.
+@@ -165,6 +181,7 @@ fn specRound(e: *ergo.Engine, dr: *ergo.dspark.Draft, rl: []f32, anchor: u32, po
+     const B = ergo.dspark.block;
+     var out: SpecRound = .{};
+     var dt: [B]u32 = undefined;
++    adaptInit();
+     const t0 = tp.sock.nowNs();
+     // ERGO_SPEC_TRIM=1: the draft makes only the rows_cfg - 1 drafts a round can verify
+     if (envU("ERGO_SPEC_TRIM", 0) != 0) dr.steps = @max(1, rows_cfg - 1);
+@@ -172,7 +189,9 @@ fn specRound(e: *ergo.Engine, dr: *ergo.dspark.Draft, rl: []f32, anchor: u32, po
+     const t1 = tp.sock.nowNs();
+     // ERGO_SPEC_CONF=logit: the anchor plus the leading drafts whose confidence logit is above it (at least one)
+     var r: u32 = rows_cfg;
+-    if (conf_thr) |thr| {
++    if (adapt_run) {
++        r = adapt.pick(&out.conf, rows_cfg);
++    } else if (conf_thr) |thr| {
+         var k: u32 = 0;
+         while (k + 1 < rows_cfg and out.conf[k] > thr) k += 1;
+         r = @max(@min(rows_cfg, 2), @min(rows_cfg, k + 1));
+@@ -194,9 +213,70 @@ fn specRound(e: *ergo.Engine, dr: *ergo.dspark.Draft, rl: []f32, anchor: u32, po
+         out.n += 1;
+         if (j + 1 >= r or dt[j] != g) break;
+     }
++    if (adapt_run or env("ERGO_SPEC_ADAPT") != null) adapt.learn(&out.conf, r, out.n);
+     return out;
+ }
+ 
++/// ERGO_SPEC_ADAPT=1 (after Tessera's adaptive draft length, kindlingai/tessera, MIT): a round's verify rows are
++/// the count that maximises the expected accepted tokens over the round's cost, cost(r) = ERGO_SPEC_COST (ms for 1 ..
++/// 8 rows, measured offline: fixed, so every rank picks the same count) and each draft's acceptance probability
++/// from its confidence logit through a calibration table learned from the verified drafts (the same on every rank:
++/// it sees only tokens). Lossless: any row count verifies exactly.
++const Adapt = struct {
++    on: bool = false,
++    cost: [ergo.dspark.block + 1]f64 = .{ 0, 67, 79.6, 92.2, 104.8, 117.4, 130, 142.6, 155.2 },
++    hit: [16]f64 = @splat(0),
++    n: [16]f64 = @splat(0),
++    min_rows: u32 = 1,
++
++    fn bin(c: f32) usize {
++        const x = (c + 4.0) * 2.0;
++        if (!(x > 0)) return 0;
++        return @min(15, @as(usize, @intFromFloat(x)));
++    }
++
++    fn prob(a: *const Adapt, c: f32) f64 {
++        const b = bin(c);
++        // prior: the logit's own sigmoid, worth two observations
++        const s = 1.0 / (1.0 + @exp(-@as(f64, c)));
++        return (a.hit[b] + 2.0 * s) / (a.n[b] + 2.0);
++    }
++
++    fn pick(a: *const Adapt, conf: *const [ergo.dspark.block]f32, rows_cfg: u32) u32 {
++        var best: u32 = @max(1, a.min_rows);
++        var best_s: f64 = -1;
++        var expect: f64 = 1;
++        var run: f64 = 1;
++        var r: u32 = 1;
++        while (r <= rows_cfg) : (r += 1) {
++            if (r > 1) {
++                run *= a.prob(conf[r - 2]);
++                expect += run;
++            }
++            if (r < a.min_rows) continue;
++            const sc = expect / a.cost[r];
++            if (sc > best_s) {
++                best_s = sc;
++                best = r;
++            }
++        }
++        return best;
++    }
++
++    fn learn(a: *Adapt, conf: *const [ergo.dspark.block]f32, rows: u32, accepted: u32) void {
++        // drafts 0 .. rows - 2 were verified while all before them matched; draft j matched when j + 1 < accepted
++        var j: u32 = 0;
++        while (j + 1 < rows and j < accepted) : (j += 1) {
++            const b = bin(conf[j]);
++            a.n[b] += 1;
++            if (j + 1 < accepted) a.hit[b] += 1;
++        }
++    }
++};
++var adapt: Adapt = .{};
++var adapt_init = false;
++var adapt_run = false;
++
+ const SpecStats = struct {
+     rounds: usize = 0,
+     tokens: usize = 0,
+@@ -223,6 +303,22 @@ const SpecStats = struct {
+     }
+ };
+ 
++/// ERGO_FEATDUMP=path (rank 0, gen with a DSpark draft): every committed position's draft features (the bf16
++/// residuals at the draft's target layers, [positions][5][hidden], as aux_cap holds them) of a prompt run, written
++/// to path.N; for training the draft on the target's own outputs
++var feat_acc: ?*std.ArrayList(u16) = null;
++var feat_gpa: std.mem.Allocator = undefined;
++
++fn featAppend(e: *ergo.Engine, rows: u32) !void {
++    const acc = feat_acc orelse return;
++    const ac = e.aux_cap orelse return;
++    const n: usize = @as(usize, rows) * ergo.aux_layers.len * e.c.hidden;
++    try acc.ensureUnusedCapacity(feat_gpa, n);
++    const old = acc.items.len;
++    acc.items.len = old + n;
++    try ac.download(0, std.mem.sliceAsBytes(acc.items[old..]));
++}
++
+ /// Speculative rounds after the first generated token `anchor0` at position `pos0`, filling out[made..] as plain
+ /// greedy decoding would (stop tokens included, as gen does).
+ fn specRounds(gpa: std.mem.Allocator, e: *ergo.Engine, dr: *ergo.dspark.Draft, anchor0: u32, pos0: u32, out: []u32, made: *usize, n_new: u32, context: u32, eos: []const u32, want_hash: bool, run_hash: *std.hash.Wyhash, rank: u32, run_index: u32) !void {
+@@ -231,6 +327,18 @@ fn specRounds(gpa: std.mem.Allocator, e: *ergo.Engine, dr: *ergo.dspark.Draft, a
+     const B = ergo.dspark.block;
+     const rows_cfg = specRowsCfg(run_index);
+     const conf_thr = specConfCfg(run_index);
++    // ERGO_SPEC_ADAPT may be a comma-separated list taken by the prompt runs in turn (as ERGO_SPEC_ROWS)
++    adaptInit();
++    if (env("ERGO_SPEC_ADAPT")) |al| {
++        var it = std.mem.tokenizeScalar(u8, al, ',');
++        var vals: [16]u32 = undefined;
++        var n: usize = 0;
++        while (it.next()) |tk| if (n < vals.len) {
++            vals[n] = std.fmt.parseInt(u32, tk, 10) catch 0;
++            n += 1;
++        };
++        if (n > 0) adapt_run = vals[run_index % n] != 0;
++    }
+     const rl = try gpa.alloc(f32, B * V);
+     defer gpa.free(rl);
+     const row_buf = try gpa.alloc(f32, H);
+@@ -256,6 +364,7 @@ fn specRounds(gpa: std.mem.Allocator, e: *ergo.Engine, dr: *ergo.dspark.Draft, a
+             if (stop or made.* == n_new) break;
+         }
+         st.add(&r, kept);
++        try featAppend(e, kept);
+         try dr.addContext(kept, pos);
+         anchor = r.toks[kept - 1];
+         pos += kept;
+@@ -1042,7 +1151,7 @@ fn gen(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u
+     const avail0 = memAvailableKb();
+     const pcp0 = pcpKb();
+     const t_load = tp.sock.nowNs();
+-    const e = try ergo.Engine.init(gpa, io, d, dir, .{ .world = world, .rank = rank, .expert_split = envU("ERGO_SPLIT", 0) != 0, .split_own_sum = envU("ERGO_SPLIT_OWN", 1) != 0, .wire_bytes = @as(usize, envU("ERGO_WIRE_KB", 0)) * 1024, .layers = layers, .fmt = fmt, .max_rows = chunk, .context = context, .head = head_fmt, .split_up = envU("ERGO_SPLIT_UP", 1), .split_down = envU("ERGO_SPLIT_DOWN", 1), .gather_reduce = envU("ERGO_GATHER_REDUCE", 0) != 0, .pick_batch = envU("ERGO_PICK_BATCH", 512), .attn_split = envU("ERGO_ATTN_SPLIT", 16), .attn_split_local = envU("ERGO_ATTN_SPLIT_LOCAL", 16), .decode_graph = envU("ERGO_GRAPH", 0) != 0, .qmv4 = envU("ERGO_QMV4", 1) != 0, .tfq5_mma = envU("ERGO_TFQ5_MMA", 0) != 0, .tfq6_mma = envU("ERGO_TFQ6_MMA", 0) != 0, .xchg_reduce = envU("ERGO_XCHG", 0) != 0, .overlap = envU("ERGO_OVERLAP", 0) != 0, .xchg_group = envU("ERGO_XCHG_GROUP", 0) != 0, .qmm_two = envU("ERGO_QMM2", 0) != 0, .mma_pf = envU("ERGO_MMA_PF", 0) != 0, .mma_ldsm = envU("ERGO_MMA_LDSM", 0) != 0, .router8 = envU("ERGO_ROUTER8", 0) != 0, .attn_overlap = envU("ERGO_ATTN_OVERLAP", 0) != 0, .fuse_pack = envU("ERGO_FUSE_PACK", 0) != 0, .shared_early = envU("ERGO_SHARED_EARLY", 0) != 0, .gsq_async = envU("ERGO_GSQ_ASYNC", 0) != 0, .attn_fa = envU("ERGO_ATTN_FA", 0) != 0, .gather16 = envU("ERGO_GATHER16", 0) != 0, .wire_fp8 = envU("ERGO_WIRE_FP8", 0) != 0, .qmm_x = envU("ERGO_QMMX", 0) != 0, .qmm3 = envU("ERGO_QMM3", 0) != 0, .shared_ovl = envU("ERGO_SHARED_OVL", 0) != 0, .emb_cache = envU("ERGO_EMB_CACHE", 0), .emb_warm = env("ERGO_EMB_WARM"), .emb_bcast = envU("ERGO_EMB_BCAST", 0) != 0, .emb_warm_own = envU("ERGO_EMB_WARM_OWN", 0) != 0, .emb_skip0 = envU("ERGO_EMB_SKIP0", 0) != 0, .verify_group = envU("ERGO_VERIFY_GROUP", 0) != 0, .aux_capture = env("ERGO_SPEC") != null, .exact_rows = env("ERGO_SPEC") != null }, comm);
++    const e = try ergo.Engine.init(gpa, io, d, dir, .{ .world = world, .rank = rank, .expert_split = envU("ERGO_SPLIT", 0) != 0, .split_own_sum = envU("ERGO_SPLIT_OWN", 1) != 0, .wire_bytes = @as(usize, envU("ERGO_WIRE_KB", 0)) * 1024, .layers = layers, .fmt = fmt, .max_rows = chunk, .context = context, .head = head_fmt, .split_up = envU("ERGO_SPLIT_UP", 1), .split_down = envU("ERGO_SPLIT_DOWN", 1), .gather_reduce = envU("ERGO_GATHER_REDUCE", 0) != 0, .pick_batch = envU("ERGO_PICK_BATCH", 512), .attn_split = envU("ERGO_ATTN_SPLIT", 16), .attn_split_local = envU("ERGO_ATTN_SPLIT_LOCAL", 16), .decode_graph = envU("ERGO_GRAPH", 0) != 0, .qmv4 = envU("ERGO_QMV4", 1) != 0, .tfq5_mma = envU("ERGO_TFQ5_MMA", 0) != 0, .tfq6_mma = envU("ERGO_TFQ6_MMA", 0) != 0, .xchg_reduce = envU("ERGO_XCHG", 0) != 0, .overlap = envU("ERGO_OVERLAP", 0) != 0, .xchg_group = envU("ERGO_XCHG_GROUP", 0) != 0, .qmm_two = envU("ERGO_QMM2", 0) != 0, .mma_pf = envU("ERGO_MMA_PF", 0) != 0, .mma_ldsm = envU("ERGO_MMA_LDSM", 0) != 0, .router8 = envU("ERGO_ROUTER8", 0) != 0, .attn_overlap = envU("ERGO_ATTN_OVERLAP", 0) != 0, .fuse_pack = envU("ERGO_FUSE_PACK", 0) != 0, .shared_early = envU("ERGO_SHARED_EARLY", 0) != 0, .gsq_async = envU("ERGO_GSQ_ASYNC", 0) != 0, .attn_fa = envU("ERGO_ATTN_FA", 0) != 0, .gather16 = envU("ERGO_GATHER16", 0) != 0, .wire_fp8 = envU("ERGO_WIRE_FP8", 0) != 0, .qmm_x = envU("ERGO_QMMX", 0) != 0, .qmm3 = envU("ERGO_QMM3", 0) != 0, .shared_ovl = envU("ERGO_SHARED_OVL", 0) != 0, .emb_cache = envU("ERGO_EMB_CACHE", 0), .emb_warm = env("ERGO_EMB_WARM"), .emb_bcast = envU("ERGO_EMB_BCAST", 0) != 0, .emb_warm_own = envU("ERGO_EMB_WARM_OWN", 0) != 0, .emb_skip0 = envU("ERGO_EMB_SKIP0", 0) != 0, .verify_group = envU("ERGO_VERIFY_GROUP", 0) != 0, .shared_pieces = envU("ERGO_SHARED_PIECES", 0), .pp = envU("ERGO_PP", 0) != 0, .wire_bf16 = envU("ERGO_WIRE_BF16", 0) != 0, .pdl = envU("ERGO_PDL", 0) != 0, .fuse_norm = envU("ERGO_FUSE_NORM", 0) != 0, .mma6_pf = envU("ERGO_MMA6_PF", 0) != 0, .router16 = envU("ERGO_ROUTER16", 0) != 0, .shared_fmt = if (env("ERGO_SHARED_FMT")) |sf| ergo.DenseFmt.parse(sf) else null, .aux_capture = env("ERGO_SPEC") != null, .exact_rows = env("ERGO_SPEC") != null }, comm);
+     defer e.deinit();
+     memLog("engine");
+     // ERGO_SPEC=draft dir: speculative decoding with the Amazon Ergo DSpark draft (greedy only); ERGO_SPEC_FMT=bf16|q8
+@@ -1084,6 +1193,30 @@ fn gen(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u
+         // prompt (ERGO_PROFILE=1 synchronises after every stage and reports where the prompt's time went)
+         e.o.prompt = true;
+         e.o.no_mma = envU("ERGO_NO_MMA", 0) != 0;
++        // ERGO_RUNVAR=pieces:gsq:pp,... : prompt run N takes entry N (mod the list) of these prompt settings
++        if (env("ERGO_RUNVAR")) |rv| {
++            var it = std.mem.tokenizeScalar(u8, rv, ',');
++            var items: [32][]const u8 = undefined;
++            var ni: usize = 0;
++            while (it.next()) |tk| if (ni < items.len) {
++                items[ni] = tk;
++                ni += 1;
++            };
++            if (ni > 0) {
++                var f = std.mem.tokenizeScalar(u8, items[run_index % ni], ':');
++                const v0 = std.fmt.parseInt(u32, f.next() orelse "0", 10) catch 0;
++                const v1 = std.fmt.parseInt(u32, f.next() orelse "0", 10) catch 0;
++                const v2 = std.fmt.parseInt(u32, f.next() orelse "0", 10) catch 0;
++                e.o.shared_pieces = v0;
++                e.o.gsq_async = v1 != 0 and e.stream3 != null;
++                e.o.pp = v2 != 0;
++                if (f.next()) |v3s| e.o.wire_bf16 = (std.fmt.parseInt(u32, v3s, 10) catch 0) != 0 and e.w16[1] != null;
++                if (f.next()) |v4s| e.o.mma6_pf = (std.fmt.parseInt(u32, v4s, 10) catch 0) != 0;
++                if (f.next()) |v5s| e.o.router16 = (std.fmt.parseInt(u32, v5s, 10) catch 0) != 0;
++                std.debug.print("RESULT rank {d} run {d} mma6 pf {d} router16 {d}\n", .{ rank, run_index, @intFromBool(e.o.mma6_pf), @intFromBool(e.o.router16) });
++                std.debug.print("RESULT rank {d} run {d} settings: shared pieces {d}, gsq async {d}, pp {d}, wire bf16 {d}\n", .{ rank, run_index, v0, @intFromBool(e.o.gsq_async), v2, @intFromBool(e.o.wire_bf16) });
++            }
++        }
+         const prof = envU("ERGO_PROFILE", 0);
+         e.o.profile = prof != 0;
+         e.stage_ms = @splat(0);
+@@ -1094,6 +1227,12 @@ fn gen(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u
+         // ERGO_AUXDUMP=path (rank 0): the residual after layers 1, 16, 31, 46, 61 (the DSpark draft target_layer_ids;
+         // features) of every position this run forwards, fp32 [positions][5][hidden], to path.N
+         const aux_path = if (rank == 0) env("ERGO_AUXDUMP") else null;
++        const feat_path = if (rank == 0) env("ERGO_FEATDUMP") else null;
++        var feat: std.ArrayList(u16) = .empty;
++        defer feat.deinit(gpa);
++        feat_gpa = gpa;
++        feat_acc = if (feat_path != null) &feat else null;
++        defer feat_acc = null;
+         var aux: std.ArrayList(f32) = .empty;
+         defer aux.deinit(gpa);
+         while (pos < ids.len) {
+@@ -1103,6 +1242,7 @@ fn gen(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u
+             if (aux_path != null) {
+                 try auxForward(gpa, e, emb, pos, n, &aux);
+             } else try e.forward(emb, pos, n, null, null);
++            if (draft != null) try featAppend(e, n);
+             if (draft) |dr| try dr.addContext(n, pos);
+             pos += n;
+             last_rows = n;
+@@ -1244,6 +1384,11 @@ fn gen(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u
+             const name = try std.fmt.bufPrint(&nb, "{s}.{d}", .{ ap, run_index });
+             try writeFile(name, std.mem.sliceAsBytes(aux.items), gpa);
+         }
++        if (feat_path) |fp| {
++            var nb: [512]u8 = undefined;
++            const name = try std.fmt.bufPrint(&nb, "{s}.{d}", .{ fp, run_index });
++            try writeFile(name, std.mem.sliceAsBytes(feat.items), gpa);
++        }
+         if (dump_path) |dp| {
+             var nb: [512]u8 = undefined;
+             const name = try std.fmt.bufPrint(&nb, "{s}.{d}", .{ dp, run_index });
+@@ -1271,9 +1416,11 @@ fn gen(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u
+ //   GEN max_new temp top_k top_p seed n_stop stop_id.. n id..   one request: the prompt's token ids
+ //   STOP                                                         ends the request being answered
+ //   QUIT                                                         every rank unloads and exits
+-// Answers: "TOK id" a generated token, then "END reason prompt_tokens reused new_tokens prompt_ms decode_ms"
+-// (reason: stop, length, cancel, context). A prompt that continues exactly what the ranks last ran (the previous
+-// prompt and its answer) is fed from where that ended; any other prompt starts from position 0.
++//   FORGET                                                       the next request starts cold (no reused positions)
++// Answers: "TOK id" a generated token, then "END reason prompt_tokens reused new_tokens prompt_ms decode_ms [hash]"
++// (reason: stop, length, cancel, context; hash: unless ERGO_PCACHE_HASH=0, the first token's logits, hex). The exact
++// prompt cache (PCache below) feeds a prompt from the longest prefix it shares with what the ranks hold whose
++// state is the bits a cold run computes; any other prompt starts from position 0.
+ //
+ // Rank 0 tells the others what to do in a gather of control words: every rank offers ctl_words i32, and all read
+ // rank 0's. While idle that runs a few times a second, so no rank waits long in a transport call.
+@@ -1351,6 +1498,225 @@ const Conn = struct {
+         const text = std.fmt.bufPrint(&b, fmt, args) catch return;
+         tp.sock.sendAll(k.fd, text) catch {};
+     }
++
++    /// Whether a command (or a new client, on `lfd`) is waiting, without reading it.
++    fn pending(k: *const Conn, lfd: tp.sock.Fd) bool {
++        if (k.buf.items.len > 0) return true;
++        var p = [_]std.c.pollfd{.{ .fd = if (k.fd >= 0) k.fd else lfd, .events = std.posix.POLL.IN, .revents = 0 }};
++        return std.c.poll(&p, 1, 0) > 0;
++    }
++};
++
++// ---- exact prompt cache (one slot: the state the ranks already hold).
++//
++// After the TensorFold prompt cache (exact reuse, snapshots at message starts) and the Kimi K3.1 Mac TP=2 recipe's
++// synchronized snap_save / snap_restore of each rank's sliding-window ring. Every rank keeps the same bookkeeping
++// (it sees the same tokens), so no rank tells another anything beyond the request.
++//
++// What makes a reused position exact: with `prompt` set, a row's result does not depend on the rows beside it or
++// on where the calls' boundaries fall (Options.prompt), so a position computed by any earlier prompt call holds the
++// bits a cold run's prompt computes for it. Generated positions (one-row decode and verification kernels) do not:
++// `exact` counts only the leading positions written by prompt calls, and after a request ends the ranks recompute
++// its generated positions with the prompt kernels while idle ("refill", given up between calls as soon as a
++// command waits). The DSpark draft's context is recomputed with them (its prompt-call kernels too).
++//
++// Global layers keep every position, the draft keeps every position, but local (sliding-window) layers keep a ring
++// of window + chunk slots: resuming at R needs positions [R + 1 - window, R) still in their slots. [vlo, vhi) is the
++// range the ring holds. A resume the ring cannot serve restores a snapshot: the window's K/V before a mark
++// position, saved while a prompt passes it (the end of the first turn: a new session with the same system prompt
++// and tools; the start of the last turn; the prompt's last position: the next turn of this conversation).
++//
++// ERGO_PCACHE=0 turns reuse off (every prompt cold). ERGO_PCACHE_ALIGN: 1 (default) the first resumed call ends on a
++// multiple of the chunk, later calls are the cold run's calls; 0 calls of `chunk` rows from the resume point;
++// 2 strict: only whole chunk-aligned prompt calls are reused (no row independence assumed; no refill).
++// ERGO_PCACHE_SNAPS (4) snapshots, ERGO_PCACHE_REFILL (256) rows a refill call (0: no refill), ERGO_PCACHE_MARK
++// (248, Ergo's <ctrl100> turn end) the token after which a turn starts, ERGO_PCACHE_HASH (1; 0: off) the logits hash in END.
++const PCache = struct {
++    const Snap = struct { sp: u32 = 0, valid: bool = false, used: u64 = 0 };
++
++    on: bool = true,
++    alignment: u32 = 1,
++    chunk: u32 = 1024,
++    refill: u32 = 256,
++    mark: u32 = 248,
++    hash: bool = false,
++    /// positions [0, exact) of the held tokens hold the bits a cold prompt computes
++    exact: usize = 0,
++    vlo: u32 = 0,
++    vhi: u32 = 0,
++    window: u32 = 0,
++    ring: u32 = 0,
++    slot_bytes: usize = 0,
++    n_local: usize = 0,
++    snaps: []Snap = &.{},
++    buf: ?cuda.DeviceBuffer = null,
++    tick: u64 = 0,
++    forget: bool = false,
++
++    fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, e: *ergo.Engine, chunk: u32) !PCache {
++        var pc: PCache = .{
++            .on = envU("ERGO_PCACHE", 1) != 0,
++            .alignment = envU("ERGO_PCACHE_ALIGN", 1),
++            .chunk = chunk,
++            .refill = envU("ERGO_PCACHE_REFILL", 256),
++            .mark = envU("ERGO_PCACHE_MARK", 248),
++            .hash = envU("ERGO_PCACHE_HASH", 1) != 0,
++            .window = e.c.swa_window,
++        };
++        if (pc.alignment >= 2) pc.refill = 0;
++        if (pc.refill > chunk) pc.refill = chunk;
++        for (e.layers) |*L| if (L.ring != 0) {
++            pc.n_local += 1;
++            pc.ring = L.ring;
++            pc.slot_bytes = L.k_cache.len / L.ring;
++        };
++        const n_snaps: usize = if (pc.on and pc.n_local > 0) envU("ERGO_PCACHE_SNAPS", 4) else 0;
++        if (n_snaps > 0) {
++            pc.snaps = try gpa.alloc(Snap, n_snaps);
++            @memset(pc.snaps, .{});
++            pc.buf = try cuda.DeviceBuffer.alloc(d, n_snaps * pc.snapBytes());
++        }
++        return pc;
++    }
++
++    fn deinit(pc: *PCache, gpa: std.mem.Allocator) void {
++        if (pc.buf) |*b| b.free();
++        if (pc.snaps.len > 0) gpa.free(pc.snaps);
++    }
++
++    fn snapBytes(pc: *const PCache) usize {
++        return pc.n_local * 2 * @as(usize, pc.window) * pc.slot_bytes;
++    }
++
++    /// positions [a, b) were just written (a call of b - a <= chunk rows)
++    fn wrote(pc: *PCache, a: u32, b: u32) void {
++        if (a < pc.vlo or a > pc.vhi) pc.vlo = a;
++        pc.vhi = b;
++        pc.vlo = @max(pc.vlo, b -| pc.ring);
++    }
++
++    /// whether a call from position r finds every key its local layers read before r in the ring
++    fn ringOk(pc: *const PCache, r: u32) bool {
++        if (pc.n_local == 0 or r == 0) return true;
++        return pc.vlo <= (r + 1) -| pc.window and r <= pc.vhi;
++    }
++
++    /// every stream idle (K/V writes can sit on the second and third streams)
++    fn syncAll(e: *ergo.Engine) !void {
++        try e.stream.synchronize();
++        if (e.stream2) |s| try s.synchronize();
++        if (e.stream3) |s| try s.synchronize();
++    }
++
++    /// save (true) snapshot `i` from the ring as the window before `sp`, or restore it into the ring
++    fn copy(pc: *PCache, e: *ergo.Engine, save: bool, i: usize, sp: u32) !void {
++        const buf = pc.buf orelse return;
++        try syncAll(e);
++        const s0 = sp -| pc.window;
++        const sb = pc.slot_bytes;
++        var j: usize = 0;
++        for (e.layers) |*L| {
++            if (L.ring == 0) continue;
++            for ([_]cuda.DeviceBuffer{ L.k_cache, L.v_cache }, 0..) |cache, k| {
++                const base = i * pc.snapBytes() + (j * 2 + k) * @as(usize, pc.window) * sb;
++                var p = s0;
++                while (p < sp) {
++                    const slot = p % pc.ring;
++                    const run = @min(sp - p, pc.ring - slot);
++                    const off = base + @as(usize, p - s0) * sb;
++                    if (save) {
++                        try buf.copyFrom(off, cache.ptr + @as(u64, slot) * sb, @as(usize, run) * sb, e.stream.handle);
++                    } else try cache.copyFrom(@as(usize, slot) * sb, buf.ptr + off, @as(usize, run) * sb, e.stream.handle);
++                    p += run;
++                }
++            }
++            j += 1;
++        }
++        try e.stream.synchronize();
++        if (!save) {
++            pc.vlo = s0;
++            pc.vhi = sp;
++        }
++    }
++
++    /// the valid snapshot with the largest position at most r
++    fn best(pc: *const PCache, r: u32) ?usize {
++        var at: ?usize = null;
++        for (pc.snaps, 0..) |s, i| if (s.valid and s.sp <= r and s.sp > 0) {
++            if (at == null or s.sp > pc.snaps[at.?].sp) at = i;
++        };
++        return at;
++    }
++
++    /// Where a prompt `ids` starts, given the `held` tokens the ranks hold state for (the ring made ready for it).
++    /// `common`: how many leading tokens they share.
++    fn startAt(pc: *PCache, e: *ergo.Engine, held: []const u32, ids: []const u32, common: *usize, restored: *u32) !u32 {
++        var l: usize = 0;
++        if (!pc.forget) {
++            const m = @min(held.len, ids.len);
++            while (l < m and held[l] == ids[l]) l += 1;
++        }
++        common.* = l;
++        restored.* = 0;
++        pc.tick += 1;
++        // a snapshot past the shared prefix holds another token history
++        for (pc.snaps) |*s| if (s.valid and (s.sp > l or pc.forget)) {
++            s.valid = false;
++        };
++        pc.forget = false;
++        if (!pc.on) return 0;
++        var cap: u32 = @intCast(@min(l, pc.exact, ids.len - 1));
++        if (pc.alignment >= 2) cap -= cap % pc.chunk;
++        if (pc.ringOk(cap)) return cap;
++        if (pc.best(cap)) |i| {
++            try pc.copy(e, false, i, pc.snaps[i].sp);
++            pc.snaps[i].used = pc.tick;
++            restored.* = pc.snaps[i].sp;
++            return pc.snaps[i].sp;
++        }
++        return 0;
++    }
++
++    /// the snapshot positions of a prompt: after its first and last turn ends, and its last position but one
++    fn marks(pc: *const PCache, ids: []const u32) [3]u32 {
++        var first: u32 = 0;
++        var last: u32 = 0;
++        for (ids[0 .. ids.len - 1], 0..) |t, i| if (t == pc.mark) {
++            if (first == 0) first = @intCast(i + 1);
++            last = @intCast(i + 1);
++        };
++        var m = [3]u32{ first, last, @intCast(ids.len - 1) };
++        if (pc.alignment >= 2) for (&m) |*x| {
++            x.* -= x.* % pc.chunk;
++        };
++        return m;
++    }
++
++    /// after a prompt call ending at `pos`: snapshot every mark in (r, pos] not yet held
++    fn snapMarks(pc: *PCache, e: *ergo.Engine, m: *[3]u32, r: u32, pos: u32) !void {
++        if (pc.snaps.len == 0) return;
++        for (m) |*x| {
++            const sp = x.*;
++            if (sp == 0 or sp > pos) continue;
++            x.* = 0;
++            var have = false;
++            for (pc.snaps) |*s| if (s.valid and s.sp == sp) {
++                s.used = pc.tick;
++                have = true;
++            };
++            if (have or sp <= r or !pc.ringOk(sp)) continue;
++            var v: usize = 0;
++            for (pc.snaps, 0..) |s, i| {
++                if (!s.valid) {
++                    v = i;
++                    break;
++                }
++                if (s.used < pc.snaps[v].used) v = i;
++            }
++            try pc.copy(e, true, v, sp);
++            pc.snaps[v] = .{ .sp = sp, .valid = true, .used = pc.tick };
++        }
++    }
+ };
+ 
+ fn serve(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8, port: u16, layers_arg: u32) !u8 {
+@@ -1373,7 +1739,7 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const
+     const context = envU("ERGO_CONTEXT", 32768);
+     const avail0 = memAvailableKb();
+     const pcp0 = pcpKb();
+-    const e = try ergo.Engine.init(gpa, io, d, dir, .{ .world = world, .rank = rank, .expert_split = envU("ERGO_SPLIT", 0) != 0, .split_own_sum = envU("ERGO_SPLIT_OWN", 1) != 0, .wire_bytes = @as(usize, envU("ERGO_WIRE_KB", 0)) * 1024, .layers = layers, .fmt = fmt, .max_rows = chunk, .context = context, .head = head_fmt, .split_up = envU("ERGO_SPLIT_UP", 1), .split_down = envU("ERGO_SPLIT_DOWN", 1), .gather_reduce = envU("ERGO_GATHER_REDUCE", 1) != 0, .pick_batch = envU("ERGO_PICK_BATCH", 512), .attn_split = envU("ERGO_ATTN_SPLIT", 16), .attn_split_local = envU("ERGO_ATTN_SPLIT_LOCAL", 16), .decode_graph = envU("ERGO_GRAPH", 0) != 0, .qmv4 = envU("ERGO_QMV4", 1) != 0, .tfq5_mma = envU("ERGO_TFQ5_MMA", 0) != 0, .tfq6_mma = envU("ERGO_TFQ6_MMA", 0) != 0, .xchg_reduce = envU("ERGO_XCHG", 0) != 0, .overlap = envU("ERGO_OVERLAP", 0) != 0, .xchg_group = envU("ERGO_XCHG_GROUP", 0) != 0, .qmm_two = envU("ERGO_QMM2", 0) != 0, .mma_pf = envU("ERGO_MMA_PF", 0) != 0, .mma_ldsm = envU("ERGO_MMA_LDSM", 0) != 0, .router8 = envU("ERGO_ROUTER8", 0) != 0, .attn_overlap = envU("ERGO_ATTN_OVERLAP", 0) != 0, .fuse_pack = envU("ERGO_FUSE_PACK", 0) != 0, .shared_early = envU("ERGO_SHARED_EARLY", 0) != 0, .gsq_async = envU("ERGO_GSQ_ASYNC", 0) != 0, .attn_fa = envU("ERGO_ATTN_FA", 0) != 0, .gather16 = envU("ERGO_GATHER16", 0) != 0, .wire_fp8 = envU("ERGO_WIRE_FP8", 0) != 0, .qmm_x = envU("ERGO_QMMX", 0) != 0, .qmm3 = envU("ERGO_QMM3", 0) != 0, .shared_ovl = envU("ERGO_SHARED_OVL", 0) != 0, .emb_cache = envU("ERGO_EMB_CACHE", 0), .emb_warm = env("ERGO_EMB_WARM"), .emb_bcast = envU("ERGO_EMB_BCAST", 0) != 0, .emb_warm_own = envU("ERGO_EMB_WARM_OWN", 0) != 0, .emb_skip0 = envU("ERGO_EMB_SKIP0", 0) != 0, .verify_group = envU("ERGO_VERIFY_GROUP", 0) != 0, .aux_capture = env("ERGO_SPEC") != null, .exact_rows = env("ERGO_SPEC") != null }, comm);
++    const e = try ergo.Engine.init(gpa, io, d, dir, .{ .world = world, .rank = rank, .expert_split = envU("ERGO_SPLIT", 0) != 0, .split_own_sum = envU("ERGO_SPLIT_OWN", 1) != 0, .wire_bytes = @as(usize, envU("ERGO_WIRE_KB", 0)) * 1024, .layers = layers, .fmt = fmt, .max_rows = chunk, .context = context, .head = head_fmt, .split_up = envU("ERGO_SPLIT_UP", 1), .split_down = envU("ERGO_SPLIT_DOWN", 1), .gather_reduce = envU("ERGO_GATHER_REDUCE", 1) != 0, .pick_batch = envU("ERGO_PICK_BATCH", 512), .attn_split = envU("ERGO_ATTN_SPLIT", 16), .attn_split_local = envU("ERGO_ATTN_SPLIT_LOCAL", 16), .decode_graph = envU("ERGO_GRAPH", 0) != 0, .qmv4 = envU("ERGO_QMV4", 1) != 0, .tfq5_mma = envU("ERGO_TFQ5_MMA", 0) != 0, .tfq6_mma = envU("ERGO_TFQ6_MMA", 0) != 0, .xchg_reduce = envU("ERGO_XCHG", 0) != 0, .overlap = envU("ERGO_OVERLAP", 0) != 0, .xchg_group = envU("ERGO_XCHG_GROUP", 0) != 0, .qmm_two = envU("ERGO_QMM2", 0) != 0, .mma_pf = envU("ERGO_MMA_PF", 0) != 0, .mma_ldsm = envU("ERGO_MMA_LDSM", 0) != 0, .router8 = envU("ERGO_ROUTER8", 0) != 0, .attn_overlap = envU("ERGO_ATTN_OVERLAP", 0) != 0, .fuse_pack = envU("ERGO_FUSE_PACK", 0) != 0, .shared_early = envU("ERGO_SHARED_EARLY", 0) != 0, .gsq_async = envU("ERGO_GSQ_ASYNC", 0) != 0, .attn_fa = envU("ERGO_ATTN_FA", 0) != 0, .gather16 = envU("ERGO_GATHER16", 0) != 0, .wire_fp8 = envU("ERGO_WIRE_FP8", 0) != 0, .qmm_x = envU("ERGO_QMMX", 0) != 0, .qmm3 = envU("ERGO_QMM3", 0) != 0, .shared_ovl = envU("ERGO_SHARED_OVL", 0) != 0, .emb_cache = envU("ERGO_EMB_CACHE", 0), .emb_warm = env("ERGO_EMB_WARM"), .emb_bcast = envU("ERGO_EMB_BCAST", 0) != 0, .emb_warm_own = envU("ERGO_EMB_WARM_OWN", 0) != 0, .emb_skip0 = envU("ERGO_EMB_SKIP0", 0) != 0, .verify_group = envU("ERGO_VERIFY_GROUP", 0) != 0, .shared_pieces = envU("ERGO_SHARED_PIECES", 0), .pp = envU("ERGO_PP", 0) != 0, .wire_bf16 = envU("ERGO_WIRE_BF16", 0) != 0, .pdl = envU("ERGO_PDL", 0) != 0, .fuse_norm = envU("ERGO_FUSE_NORM", 0) != 0, .mma6_pf = envU("ERGO_MMA6_PF", 0) != 0, .router16 = envU("ERGO_ROUTER16", 0) != 0, .shared_fmt = if (env("ERGO_SHARED_FMT")) |sf| ergo.DenseFmt.parse(sf) else null, .aux_capture = env("ERGO_SPEC") != null, .exact_rows = env("ERGO_SPEC") != null }, comm);
+     defer e.deinit();
+     // ERGO_SPEC=draft dir: greedy requests decode speculatively with the Amazon Ergo DSpark draft (lossless: the
+     // tokens plain greedy decoding gives); ERGO_SPEC_FMT, ERGO_SPEC_ROWS (one count), ERGO_SPEC_CONF as in gen
+@@ -1423,6 +1789,10 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const
+     defer ids.deinit(gpa);
+     var hist: std.ArrayList(u32) = .empty; // the tokens the ranks hold state for, position 0 on
+     defer hist.deinit(gpa);
++    var pc = try PCache.init(gpa, d, e, chunk);
++    defer pc.deinit(gpa);
++    if (rank == 0) std.debug.print("RESULT rank 0: exact prompt cache {s}, align {d}, {d} snapshots ({d:.1} MiB a rank), refill {d} rows a call\n", .{ if (pc.on) "on" else "off", pc.alignment, pc.snaps.len, @as(f64, @floatFromInt(pc.snaps.len * pc.snapBytes())) / (1 << 20), pc.refill });
++    var forget_next = false;
+     var quit = false;
+     while (true) {
+         // rank 0: the next command, or none within a quarter second
+@@ -1439,6 +1809,8 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const
+                 const word = it.next() orelse "";
+                 if (std.mem.eql(u8, word, "QUIT")) {
+                     quit = true;
++                } else if (std.mem.eql(u8, word, "FORGET")) {
++                    forget_next = true;
+                 } else if (std.mem.eql(u8, word, "GEN")) parse: {
+                     req.max_new = std.fmt.parseInt(u32, it.next() orelse break :parse, 10) catch break :parse;
+                     req.temp = std.fmt.parseFloat(f32, it.next() orelse break :parse) catch break :parse;
+@@ -1475,6 +1847,8 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const
+             ctl.out[7] = @bitCast(req.seed);
+             ctl.out[8] = @intCast(req.n_stop);
+             for (0..16) |i| ctl.out[9 + i] = @intCast(req.stops[i]);
++            ctl.out[25] = @intFromBool(forget_next);
++            forget_next = false;
+             for (ids.items[0..sent], 0..) |id, i| ctl.out[ctl_head + i] = @intCast(id);
+         }
+         try ctl.round(ctl_words);
+@@ -1487,6 +1861,7 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const
+             for (ctl.in[ctl_head..][0..@intCast(ctl.in[1])]) |v| try ids.append(gpa, @intCast(v));
+         }
+         const total: usize = @intCast(ctl.in[2]);
++        if (ctl.in[25] != 0) pc.forget = true;
+         while (if (rank == 0) sent < total else ids.items.len < total) {
+             var n: usize = 0;
+             if (rank == 0) {
+@@ -1500,34 +1875,44 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const
+             if (rank != 0) for (ctl.in[ctl_head..][0..@intCast(ctl.in[1])]) |v| try ids.append(gpa, @intCast(v));
+         }
+ 
+-        // the prompt, from where the held state ends when the prompt continues it
++        // the prompt, from the longest prefix the ranks hold exactly (PCache)
+         const t0 = tp.sock.nowNs();
+-        var start: usize = 0;
+-        if (hist.items.len <= ids.items.len and std.mem.eql(u32, hist.items, ids.items[0..hist.items.len])) start = @min(hist.items.len, ids.items.len - 1);
++        var common: usize = 0;
++        var restored: u32 = 0;
++        const start: usize = try pc.startAt(e, hist.items, ids.items, &common, &restored);
+         hist.clearRetainingCapacity();
+         try hist.appendSlice(gpa, ids.items);
++        pc.exact = start;
++        var marks = pc.marks(ids.items);
+         e.o.prompt = true;
+         var pos: u32 = @intCast(start);
+         var last_rows: u32 = 0;
+         while (pos < ids.items.len) {
+-            const n: u32 = @intCast(@min(chunk, ids.items.len - pos));
++            // align: the first call ends where a cold run's call ends
++            const room: u32 = if (pc.alignment >= 1) chunk - pos % chunk else chunk;
++            const n: u32 = @intCast(@min(room, ids.items.len - pos));
+             const emb = try e.embed(ids.items[pos..][0..n]);
+             defer gpa.free(emb);
+             try e.forward(emb, pos, n, null, null);
+             if (draft) |dr| try dr.addContext(n, pos);
++            pc.wrote(pos, pos + n);
+             pos += n;
+             last_rows = n;
++            try pc.snapMarks(e, &marks, @intCast(start), pos);
+         }
+         try e.stream.synchronize();
+         e.o.prompt = false;
++        pc.exact = if (pc.alignment >= 2) ids.items.len - ids.items.len % chunk else ids.items.len;
+         const t1 = tp.sock.nowNs();
+         var st: SpecStats = .{};
+         var prng = std.Random.DefaultPrng.init(req.seed);
+         var made: u32 = 0;
+         var row: u32 = last_rows - 1;
+         var reason: []const u8 = "length";
++        var lhash: u64 = 0;
+         while (true) {
+             try e.nextLogits(row, logits);
++            if (pc.hash and made == 0 and rank == 0) lhash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(logits));
+             const tok = try pick(gpa, logits, req.temp, req.top_k, req.top_p, prng.random());
+             var stop = false;
+             for (req.stops[0..req.n_stop]) |x| stop = stop or tok == x;
+@@ -1539,7 +1924,7 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const
+             if (rank == 0) conn.say("TOK {d}\n", .{tok});
+             if (made >= req.max_new) break;
+             if (draft != null and req.temp <= 0) {
+-                reason = try serveSpec(e, draft.?, spec_rl, spec_rows, spec_conf, &ctl, &conn, gpa, &scratch, &quit, &hist, req, tok, &pos, &made, context, rank, &st);
++                reason = try serveSpec(e, draft.?, spec_rl, spec_rows, spec_conf, &ctl, &conn, gpa, &scratch, &quit, &hist, req, tok, &pos, &made, context, rank, &st, &pc);
+                 break;
+             }
+             if (pos + 1 >= context) {
+@@ -1572,6 +1957,7 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const
+             defer gpa.free(emb);
+             try e.forward(emb, pos, 1, null, null);
+             if (draft) |dr| try dr.addContext(1, pos);
++            pc.wrote(pos, pos + 1);
+             try hist.append(gpa, tok);
+             pos += 1;
+             row = 0;
+@@ -1579,8 +1965,40 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const
+         const t2 = tp.sock.nowNs();
+         if (rank == 0) st.print(" request");
+         if (rank == 0) {
+-            conn.say("END {s} {d} {d} {d} {d} {d}\n", .{ reason, ids.items.len, start, made, (t1 - t0) / std.time.ns_per_ms, (t2 - t1) / std.time.ns_per_ms });
+-            std.debug.print("RESULT rank 0: request of {d} prompt tokens ({d} held), {d} new, {s}: prompt {d} ms, tokens {d} ms\n", .{ ids.items.len, start, made, reason, (t1 - t0) / std.time.ns_per_ms, (t2 - t1) / std.time.ns_per_ms });
++            if (pc.hash) {
++                conn.say("END {s} {d} {d} {d} {d} {d} {x:0>16}\n", .{ reason, ids.items.len, start, made, (t1 - t0) / std.time.ns_per_ms, (t2 - t1) / std.time.ns_per_ms, lhash });
++            } else conn.say("END {s} {d} {d} {d} {d} {d}\n", .{ reason, ids.items.len, start, made, (t1 - t0) / std.time.ns_per_ms, (t2 - t1) / std.time.ns_per_ms });
++            std.debug.print("RESULT rank 0: request of {d} prompt tokens ({d} held: {d} shared, snapshot {d}), {d} new, {s}: prompt {d} ms, tokens {d} ms, logits {x:0>16}\n", .{ ids.items.len, start, common, restored, made, reason, (t1 - t0) / std.time.ns_per_ms, (t2 - t1) / std.time.ns_per_ms, lhash });
++        }
++        // refill: the generated positions again with the prompt kernels while no command waits, so the next turn
++        // can reuse them exactly
++        if (pc.on and pc.refill > 0 and !quit and pc.exact < hist.items.len) refill: {
++            const tr0 = tp.sock.nowNs();
++            var r0: u32 = @intCast(pc.exact);
++            if (!pc.ringOk(r0)) {
++                const i = pc.best(r0) orelse break :refill;
++                try pc.copy(e, false, i, pc.snaps[i].sp);
++                r0 = pc.snaps[i].sp;
++            }
++            const len: u32 = @intCast(hist.items.len);
++            var p = r0;
++            e.o.prompt = true;
++            defer e.o.prompt = false;
++            while (p < len) {
++                ctl.out[0] = if (rank == 0 and conn.pending(lfd)) 1 else 0;
++                try ctl.round(4);
++                if (ctl.in[0] != 0) break;
++                const n: u32 = @min(pc.refill, len - p);
++                const emb = try e.embed(hist.items[p..][0..n]);
++                defer gpa.free(emb);
++                try e.forward(emb, p, n, null, null);
++                if (draft) |dr| try dr.addContext(n, p);
++                pc.wrote(p, p + n);
++                p += n;
++                pc.exact = @max(pc.exact, p);
++            }
++            try e.stream.synchronize();
++            if (rank == 0) std.debug.print("RESULT rank 0: refill {d} -> {d} of {d} held in {d} ms\n", .{ r0, pc.exact, len, (tp.sock.nowNs() - tr0) / std.time.ns_per_ms });
+         }
+     }
+     if (comm) |cm| {
+@@ -1593,7 +2011,7 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const
+ 
+ /// A greedy request's tokens after its first, a speculative round at a time: says "TOK id" for each, checks for a
+ /// cancel once a round, keeps hist and the draft's context to the rows the ranks hold. Returns the end reason.
+-fn serveSpec(e: *ergo.Engine, dr: *ergo.dspark.Draft, rl: []f32, rows_cfg: u32, conf: ?f32, ctl: anytype, conn: anytype, gpa: std.mem.Allocator, scratch: anytype, quit: *bool, hist: *std.ArrayList(u32), req: anytype, first: u32, pos: *u32, made: *u32, context: u32, rank: u32, st: *SpecStats) ![]const u8 {
++fn serveSpec(e: *ergo.Engine, dr: *ergo.dspark.Draft, rl: []f32, rows_cfg: u32, conf: ?f32, ctl: anytype, conn: anytype, gpa: std.mem.Allocator, scratch: anytype, quit: *bool, hist: *std.ArrayList(u32), req: anytype, first: u32, pos: *u32, made: *u32, context: u32, rank: u32, st: *SpecStats, pc: *PCache) ![]const u8 {
+     var anchor = first;
+     while (true) {
+         if (pos.* + ergo.dspark.block + 1 >= context) return "context";
+@@ -1617,6 +2035,7 @@ fn serveSpec(e: *ergo.Engine, dr: *ergo.dspark.Draft, rl: []f32, rows_cfg: u32,
+         try ctl.round(4);
+         if (ctl.in[0] != 0) return "cancel";
+         const r = try specRound(e, dr, rl, anchor, pos.*, rows_cfg, conf);
++        pc.wrote(pos.*, pos.* + r.rows);
+         var kept: u32 = 0;
+         var reason: ?[]const u8 = null;
+         while (kept < r.n) {
+-- 
+2.43.0
+

@@ -1,0 +1,106 @@
+##### ab16: ERGO_FMT=q8 ERGO_HEAD_FMT=q8 ERGO_GATHER_REDUCE=1 ERGO_MEM_FLOOR_GIB=8 ERGO_HASH=1 ERGO_CONTEXT=16384 ERGO_SPLIT=1 ERGO_SPLIT_UP=8 ERGO_SPLIT_DOWN=8 ERGO_CHUNK=1024 ERGO_PICK_BATCH=1024 ERGO_GRAPH=1 TF_TP_MAILBOX_MAX_KB=1024 ERGO_TFQ5_MMA=1 ERGO_XCHG=1 ERGO_OVERLAP=1 ERGO_ROUTER8=1 ERGO_MMA_PF=1 ERGO_XCHG_GROUP=1 ERGO_QMM2=1 ERGO_ATTN_OVERLAP=1 ERGO_FUSE_PACK=1 ERGO_SHARED_EARLY=1 ERGO_ATTN_FA=1 ERGO_GSQ_ASYNC=1 ERGO_GATHER16=1 ERGO_MMA_LDSM=1 ERGO_X8=1 ERGO_X8_FETCH='ssh -o BatchMode=yes -o Compression=no user@storage-host cat' ERGO_SHARED_OVL=1 ERGO_EMB_CACHE=256 ERGO_EMB_BCAST=1 ERGO_EMB_WARM_OWN=1 ERGO_EMB_SKIP0=1 ERGO_VERIFY_GROUP=1 ERGO_SPEC_TRIM=1 ERGO_QMM3=1 ERGO_MEMLOG=1 ERGO_PDL=1 ERGO_FUSE_NORM=1 ERGO_SPEC=$HOME/models/Ergo-dspark ERGO_SPEC_FMT=q4 ERGO_SPEC_ROWS=7 ERGO_SPEC_CONF=0.5 ERGO_PP=1 ERGO_WIRE_BF16=1 ERGO_SHARED_PIECES=4 ERGO_RUNVAR=0:1:0:0,4:1:1:1,0:1:0:0,4:1:1:1,4:1:0:1,4:1:0:1,0:1:1:1,0:1:1:1,4:1:1:1,0:1:0:0,4:1:1:1,4:1:1:1,4:1:1:1,4:1:1:1,4:1:1:1,4:1:1:1,4:1:1:1,4:1:1:1,4:1:1:1,4:1:1:1,4:1:1:1,4:1:1:1,4:1:1:1,4:1:1:1,4:1:1:1,4:1:1:1,4:1:1:1,4:1:1:1,4:1:1:1,4:1:1:1 ERGO_SPEC_ADAPT=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0 ERGO_SPEC_ON=1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0
+drop: r0 71.18  r1 71.26  r2 71.19  r3 71.21  
+RESULT rank 0: DSpark draft 0.62 GiB
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 45 rounds, mean acceptance 2.822 tokens a round, 3.47 rows verified a round, draft 9.15 ms and verify 83.76 ms a round; tokens a round: 1:9 2:20 3:4 4:4 5:2 6:2 7:4 8:0
+prompt 2048: TTFT 4.339 s, decode 30.27 tok/s (33.0 ms)
+HASH rank 0 all 128 steps: 6a746ee5a5c23600
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 45 rounds, mean acceptance 2.822 tokens a round, 3.47 rows verified a round, draft 9.18 ms and verify 83.00 ms a round; tokens a round: 1:9 2:20 3:4 4:4 5:2 6:2 7:4 8:0
+prompt 2048: TTFT 3.261 s, decode 30.51 tok/s (32.8 ms)
+HASH rank 0 all 128 steps: 6a746ee5a5c23600
+prompt 16383: TTFT 33.826 s, decode 0.00 tok/s (0.0 ms)
+HASH rank 0 all 1 steps: 8ee42365190e7911
+prompt 16383: TTFT 27.408 s, decode 0.00 tok/s (0.0 ms)
+HASH rank 0 all 1 steps: 8ee42365190e7911
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 45 rounds, mean acceptance 2.822 tokens a round, 3.47 rows verified a round, draft 9.34 ms and verify 83.57 ms a round; tokens a round: 1:9 2:20 3:4 4:4 5:2 6:2 7:4 8:0
+prompt 2048: TTFT 3.657 s, decode 30.27 tok/s (33.0 ms)
+HASH rank 0 all 128 steps: 6a746ee5a5c23600
+prompt 16383: TTFT 30.052 s, decode 0.00 tok/s (0.0 ms)
+HASH rank 0 all 1 steps: 8ee42365190e7911
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 45 rounds, mean acceptance 2.822 tokens a round, 3.47 rows verified a round, draft 9.29 ms and verify 82.62 ms a round; tokens a round: 1:9 2:20 3:4 4:4 5:2 6:2 7:4 8:0
+prompt 2048: TTFT 3.478 s, decode 30.60 tok/s (32.7 ms)
+HASH rank 0 all 128 steps: 6a746ee5a5c23600
+prompt 16383: TTFT 28.655 s, decode 0.00 tok/s (0.0 ms)
+HASH rank 0 all 1 steps: 8ee42365190e7911
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 45 rounds, mean acceptance 2.822 tokens a round, 3.47 rows verified a round, draft 9.36 ms and verify 83.41 ms a round; tokens a round: 1:9 2:20 3:4 4:4 5:2 6:2 7:4 8:0
+prompt 2048: TTFT 3.305 s, decode 30.32 tok/s (33.0 ms)
+HASH rank 0 all 128 steps: 6a746ee5a5c23600
+prompt 16383: TTFT 33.168 s, decode 0.00 tok/s (0.0 ms)
+HASH rank 0 all 1 steps: 8ee42365190e7911
+prompt 16383: TTFT 27.282 s, decode 0.00 tok/s (0.0 ms)
+HASH rank 0 all 1 steps: 8ee42365190e7911
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 67 rounds, mean acceptance 1.896 tokens a round, 2.51 rows verified a round, draft 8.75 ms and verify 67.76 ms a round; tokens a round: 1:21 2:33 3:12 4:1 5:0 6:0 7:0 8:0
+prompt 69: TTFT 0.403 s, decode 24.71 tok/s (40.5 ms)
+HASH rank 0 all 128 steps: de8e46e6ce7c3e53
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 54 rounds, mean acceptance 2.352 tokens a round, 2.96 rows verified a round, draft 8.83 ms and verify 73.89 ms a round; tokens a round: 1:15 2:19 3:14 4:1 5:2 6:3 7:0 8:0
+prompt 69: TTFT 0.405 s, decode 28.34 tok/s (35.3 ms)
+HASH rank 0 all 128 steps: fd72b7d7b411e413
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 75 rounds, mean acceptance 1.693 tokens a round, 2.20 rows verified a round, draft 8.77 ms and verify 64.29 ms a round; tokens a round: 1:30 2:38 3:7 4:0 5:0 6:0 7:0 8:0
+prompt 66: TTFT 0.395 s, decode 23.12 tok/s (43.3 ms)
+HASH rank 0 all 128 steps: 668b38929e646ab7
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 52 rounds, mean acceptance 2.442 tokens a round, 3.10 rows verified a round, draft 8.77 ms and verify 75.31 ms a round; tokens a round: 1:16 2:18 3:7 4:6 5:1 6:3 7:1 8:0
+prompt 69: TTFT 0.398 s, decode 28.95 tok/s (34.5 ms)
+HASH rank 0 all 128 steps: 70839878c0a03126
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 69 rounds, mean acceptance 1.841 tokens a round, 2.49 rows verified a round, draft 8.73 ms and verify 68.57 ms a round; tokens a round: 1:33 2:25 3:6 4:1 5:2 6:2 7:0 8:0
+prompt 93: TTFT 0.477 s, decode 23.75 tok/s (42.1 ms)
+HASH rank 0 all 128 steps: 662761ab487040f7
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 24 rounds, mean acceptance 5.292 tokens a round, 6.25 rows verified a round, draft 9.08 ms and verify 118.47 ms a round; tokens a round: 1:2 2:2 3:2 4:3 5:0 6:2 7:13 8:0
+prompt 69: TTFT 0.415 s, decode 41.29 tok/s (24.2 ms)
+HASH rank 0 all 128 steps: f7b23f3dd374b4ac
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 36 rounds, mean acceptance 3.528 tokens a round, 4.53 rows verified a round, draft 8.91 ms and verify 96.71 ms a round; tokens a round: 1:7 2:6 3:8 4:5 5:2 6:2 7:6 8:0
+prompt 64: TTFT 0.387 s, decode 33.28 tok/s (30.1 ms)
+HASH rank 0 all 128 steps: 103178180c6cc84d
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 43 rounds, mean acceptance 2.953 tokens a round, 3.47 rows verified a round, draft 8.85 ms and verify 82.81 ms a round; tokens a round: 1:8 2:19 3:3 4:5 5:1 6:2 7:5 8:0
+prompt 96: TTFT 0.487 s, decode 32.11 tok/s (31.1 ms)
+HASH rank 0 all 128 steps: c604bfc0a12257cb
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 58 rounds, mean acceptance 2.190 tokens a round, 3.21 rows verified a round, draft 8.71 ms and verify 75.89 ms a round; tokens a round: 1:17 2:17 3:20 4:4 5:0 6:0 7:0 8:0
+prompt 69: TTFT 0.403 s, decode 25.80 tok/s (38.8 ms)
+HASH rank 0 all 128 steps: de8e46e6ce7c3e53
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 53 rounds, mean acceptance 2.396 tokens a round, 3.49 rows verified a round, draft 8.79 ms and verify 80.10 ms a round; tokens a round: 1:16 2:14 3:16 4:2 5:3 6:2 7:0 8:0
+prompt 69: TTFT 0.400 s, decode 26.88 tok/s (37.2 ms)
+HASH rank 0 all 128 steps: fd72b7d7b411e413
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 67 rounds, mean acceptance 1.896 tokens a round, 2.82 rows verified a round, draft 8.74 ms and verify 71.53 ms a round; tokens a round: 1:27 2:21 3:18 4:1 5:0 6:0 7:0 8:0
+prompt 66: TTFT 0.394 s, decode 23.55 tok/s (42.5 ms)
+HASH rank 0 all 128 steps: 668b38929e646ab7
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 52 rounds, mean acceptance 2.442 tokens a round, 3.52 rows verified a round, draft 8.76 ms and verify 80.01 ms a round; tokens a round: 1:19 2:10 3:11 4:7 5:3 6:2 7:0 8:0
+prompt 69: TTFT 0.403 s, decode 27.43 tok/s (36.5 ms)
+HASH rank 0 all 128 steps: 70839878c0a03126
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 62 rounds, mean acceptance 2.048 tokens a round, 2.90 rows verified a round, draft 8.76 ms and verify 73.61 ms a round; tokens a round: 1:29 2:11 3:17 4:2 5:1 6:2 7:0 8:0
+prompt 93: TTFT 0.472 s, decode 24.80 tok/s (40.3 ms)
+HASH rank 0 all 128 steps: 662761ab487040f7
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 24 rounds, mean acceptance 5.292 tokens a round, 5.88 rows verified a round, draft 9.08 ms and verify 113.46 ms a round; tokens a round: 1:0 2:3 3:4 4:1 5:2 6:3 7:11 8:0
+prompt 69: TTFT 0.411 s, decode 42.98 tok/s (23.3 ms)
+HASH rank 0 all 128 steps: f7b23f3dd374b4ac
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 35 rounds, mean acceptance 3.629 tokens a round, 4.86 rows verified a round, draft 8.94 ms and verify 99.35 ms a round; tokens a round: 1:6 2:5 3:7 4:6 5:5 6:1 7:5 8:0
+prompt 64: TTFT 0.388 s, decode 33.38 tok/s (30.0 ms)
+HASH rank 0 all 128 steps: 103178180c6cc84d
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 43 rounds, mean acceptance 2.953 tokens a round, 3.74 rows verified a round, draft 8.80 ms and verify 85.25 ms a round; tokens a round: 1:6 2:15 3:11 4:3 5:5 6:0 7:3 8:0
+prompt 96: TTFT 0.513 s, decode 31.30 tok/s (32.0 ms)
+HASH rank 0 all 128 steps: c604bfc0a12257cb
+prompt 93: TTFT 0.475 s, decode 20.94 tok/s (47.7 ms)
+HASH rank 0 all 128 steps: 662761ab487040f7
+prompt 96: TTFT 0.485 s, decode 21.05 tok/s (47.5 ms)
+HASH rank 0 all 128 steps: c604bfc0a12257cb
+prompt 2048: TTFT 3.281 s, decode 20.71 tok/s (48.3 ms)
+HASH rank 0 all 128 steps: 6a746ee5a5c23600
+rank hashes agree: 1 distinct sequence(s)

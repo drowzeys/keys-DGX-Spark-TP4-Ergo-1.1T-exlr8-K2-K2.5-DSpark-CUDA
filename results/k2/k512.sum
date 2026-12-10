@@ -1,0 +1,32 @@
+##### k512: ERGO_FMT=q8 ERGO_HEAD_FMT=q8 ERGO_GATHER_REDUCE=1 ERGO_MEM_FLOOR_GIB=8 ERGO_HASH=1 ERGO_CONTEXT=16384 ERGO_SPLIT=1 ERGO_SPLIT_UP=8 ERGO_SPLIT_DOWN=8 ERGO_CHUNK=1024 ERGO_PICK_BATCH=1024 ERGO_GRAPH=1 TF_TP_MAILBOX_MAX_KB=1024 ERGO_TFQ5_MMA=1 ERGO_XCHG=1 ERGO_OVERLAP=1 ERGO_ROUTER8=1 ERGO_MMA_PF=1 ERGO_XCHG_GROUP=1 ERGO_QMM2=1 ERGO_ATTN_OVERLAP=1 ERGO_FUSE_PACK=1 ERGO_SHARED_EARLY=1 ERGO_ATTN_FA=1 ERGO_GSQ_ASYNC=1 ERGO_GATHER16=1 ERGO_MMA_LDSM=1 ERGO_X8=1 ERGO_X8_FETCH='ssh -o BatchMode=yes -o Compression=no user@storage-host cat' ERGO_SHARED_OVL=1 ERGO_EMB_CACHE=256 ERGO_EMB_BCAST=1 ERGO_EMB_WARM_OWN=1 ERGO_EMB_SKIP0=1 ERGO_VERIFY_GROUP=1 ERGO_SPEC_TRIM=1 ERGO_QMM3=1 ERGO_MEMLOG=1 ERGO_PDL=1 ERGO_FUSE_NORM=1 ERGO_SPEC=$HOME/models/Ergo-dspark ERGO_SPEC_FMT=q4 ERGO_SPEC_ROWS=7 ERGO_SPEC_CONF=0.5 ERGO_CONTEXT=524288 ERGO_ATTN_LONG=512 ERGO_PP=1 ERGO_WIRE_BF16=1 ERGO_SHARED_PIECES=4 ERGO_SPEC_ADAPT=1 ERGO_RUNVAR=4:1:1:1 ERGO_SPEC_ON=1,1,0,1,1,0,0,0,1 ERGO_ATTN_LONG_ON=1,1,1,1,1024,1024,512,0,1024
+drop: r0 81.62  r1 81.54  r2 81.65  r3 81.59  
+RESULT rank 0: DSpark draft 3.04 GiB
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 115 rounds, mean acceptance 2.217 tokens a round, 3.20 rows verified a round, draft 9.77 ms and verify 77.95 ms a round; tokens a round: 1:36 2:33 3:34 4:10 5:1 6:1 7:0 8:0
+prompt 69: TTFT 0.429 s, decode 25.21 tok/s (39.7 ms)
+HASH rank 0 all 256 steps: afebb31220cfc0af
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 45 rounds, mean acceptance 5.667 tokens a round, 5.98 rows verified a round, draft 9.99 ms and verify 117.49 ms a round; tokens a round: 1:1 2:2 3:5 4:4 5:3 6:6 7:24 8:0
+prompt 69: TTFT 0.412 s, decode 44.26 tok/s (22.6 ms)
+HASH rank 0 all 256 steps: 53f5de41a3b147b9
+prompt 93: TTFT 0.498 s, decode 19.86 tok/s (50.4 ms)
+HASH rank 0 all 256 steps: 69b5ef7fdcde0727
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 79 rounds, mean acceptance 3.228 tokens a round, 4.10 rows verified a round, draft 10.27 ms and verify 93.44 ms a round; tokens a round: 1:16 2:17 3:15 4:14 5:5 6:5 7:7 8:0
+prompt 2048: TTFT 3.586 s, decode 31.03 tok/s (32.2 ms)
+HASH rank 0 all 256 steps: c373e48a9136a3c2
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 87 rounds, mean acceptance 2.931 tokens a round, 3.85 rows verified a round, draft 31.51 ms and verify 126.52 ms a round; tokens a round: 1:21 2:16 3:20 4:16 5:9 6:2 7:3 8:0
+prompt 99604: TTFT 194.619 s, decode 18.51 tok/s (54.0 ms)
+HASH rank 0 all 256 steps: 2b5165ca94bb8da4
+prompt 99604: TTFT 193.087 s, decode 15.71 tok/s (63.6 ms)
+HASH rank 0 all 256 steps: 2b5165ca94bb8da4
+prompt 99604: TTFT 192.994 s, decode 15.60 tok/s (64.1 ms)
+HASH rank 0 all 256 steps: b8b8c43de7c1d5c7
+prompt 99604: TTFT 194.100 s, decode 13.43 tok/s (74.5 ms)
+HASH rank 0 all 256 steps: c3b79ba71aa4cb99
+RESULT rank 0 spec setting: 7 rows a round, confidence threshold 0.50
+RESULT rank 0 spec: 95 rounds, mean acceptance 2.684 tokens a round, 3.65 rows verified a round, draft 115.06 ms and verify 233.46 ms a round; tokens a round: 1:28 2:19 3:23 4:12 5:9 6:1 7:3 8:0
+prompt 449577: TTFT 1402.467 s, decode 7.70 tok/s (129.9 ms)
+HASH rank 0 all 256 steps: 4d736b6c5073fb60
+rank hashes agree: 1 distinct sequence(s)

@@ -1,0 +1,15 @@
+prose0  n=256  NLL A 0.7424 B 0.8333 (PPL 2.101 / 2.301)  top-1 vs text A 0.812 B 0.789  A/B agree 0.848  KL(A||B) 0.2634
+prose1  n=256  NLL A 0.4850 B 0.5795 (PPL 1.624 / 1.785)  top-1 vs text A 0.891 B 0.859  A/B agree 0.883  KL(A||B) 0.2965
+prose2  n=256  NLL A 1.1793 B 1.2012 (PPL 3.252 / 3.324)  top-1 vs text A 0.684 B 0.691  A/B agree 0.898  KL(A||B) 0.1294
+prose3  n=256  NLL A 1.0605 B 1.2587 (PPL 2.888 / 3.521)  top-1 vs text A 0.742 B 0.660  A/B agree 0.805  KL(A||B) 0.2615
+code0   n=256  NLL A 0.0712 B 0.1521 (PPL 1.074 / 1.164)  top-1 vs text A 0.977 B 0.945  A/B agree 0.953  KL(A||B) 0.1093
+code1   n=256  NLL A 0.2301 B 0.2424 (PPL 1.259 / 1.274)  top-1 vs text A 0.953 B 0.941  A/B agree 0.957  KL(A||B) 0.0810
+chat0   n=256  NLL A 1.6299 B 1.6297 (PPL 5.103 / 5.102)  top-1 vs text A 0.547 B 0.543  A/B agree 0.926  KL(A||B) 0.0170
+chat1   n=256  NLL A 0.8498 B 0.8686 (PPL 2.339 / 2.384)  top-1 vs text A 0.734 B 0.723  A/B agree 0.969  KL(A||B) 0.0215
+force0  n=128  NLL A 0.2624 B 0.4872 (PPL 1.300 / 1.628)  top-1 vs text A 0.922 B 0.828  A/B agree 0.844  KL(A||B) 0.2775
+force1  n=128  NLL A 0.4107 B 0.5001 (PPL 1.508 / 1.649)  top-1 vs text A 0.883 B 0.844  A/B agree 0.828  KL(A||B) 0.3613
+force2  n=128  NLL A 0.1375 B 0.1609 (PPL 1.147 / 1.175)  top-1 vs text A 0.945 B 0.945  A/B agree 0.922  KL(A||B) 0.0821
+prose   NLL A 0.8668 B 0.9682  PPL A 2.379 B 2.633 (B/A +10.67%)  top-1 vs text A 0.782 B 0.750  agree 0.858  KL 0.2377
+code    NLL A 0.1507 B 0.1972  PPL A 1.163 B 1.218 (B/A +4.77%)  top-1 vs text A 0.965 B 0.943  agree 0.955  KL 0.0951
+chat    NLL A 1.2399 B 1.2492  PPL A 3.455 B 3.487 (B/A +0.94%)  top-1 vs text A 0.641 B 0.633  agree 0.947  KL 0.0193
+all     NLL A 0.7004 B 0.7726  PPL A 2.015 B 2.165 (B/A +7.49%)  top-1 vs text A 0.812 B 0.785  agree 0.898  KL 0.1621
