@@ -48,7 +48,7 @@ comm on other streams (AllGather 60.7, SendRecv 33.6, roce 28.3 s); main stream 
 ~0.65 s vs TFQ-3.00's TFQ6 MMA ~0.69 s: not the gap; a new expert kernel was not built (P(>=5 % end to end) ~0.15).
 1M TTFT est. (fit T = a n + b n^2 to 100K/450K, before FA2): 900K ~69 min, 1M ~83 min.
 
-## K2 1M serve (ERGO_CKPT=k2 ./serve5.sh start; binary 7ac55295, ctx 1048576, prompt-cache front end)
+## K2 1M serve (lab serve script, k2 preset; binary 7ac55295, ctx 1048576, prompt-cache front end)
 - Load 2026-12-08 23:07-23:33; DSpark draft 5.54 GiB a rank at 1M (its KV is not in "device buffers").
 - Smoke OK ("The three primary colors are red, yellow, and blue."). apibench (thinking on, 300 tokens, greedy/spec):
   prose 24.36 / 24.29 tok/s, code 30.52 / 30.25 tok/s, TTFT 0.29-0.97 s.

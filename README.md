@@ -14,8 +14,8 @@ speculative decoding, behind an OpenAI-compatible API. Two recipes:
 | Shared expert | 4 bits | 4 bits |
 | Dense side and router | the release's `dense/` (byte-identical to the BF16 model's) | its own `dense/`, retuned after quantization |
 | Engine | patches 0001–0003 (engine branch `ergo-exlr8` @ `9fa54788`) | patches 0001–0004 (branch `ergo-exlr8-k25` @ `af7fb44b`) |
-| Context | **up to 1M tokens** (measured) | 16K measured; 768K experimental, in progress |
-| Memory a node at 16K | 72.4–72.5 GiB | 88.6–89.5 GiB |
+| Context | **up to 1M tokens** (measured) | up to **640K** (655,360, measured); 768K does not fit |
+| Memory a node | 72.4–72.5 GiB at 16K, 93.4–93.8 at 1M | 88.6–89.5 GiB at 16K, 101.5–102.2 at 640K |
 | Perplexity vs Ergo-TFQ-3.00 | +7.5 % (prose +10.7 %) | **+3.8 %** (prose +6.4 %) |
 
 The engine is `tf-ergo-cuda`, a tensor-parallel CUDA engine for Ergo written for
@@ -35,28 +35,38 @@ Four DGX Sparks (GB10, driver 580.173.02, CUDA 13.0), one 200G QSFP cable each i
 NIC function a Spark, the serve settings below (1,024 prompt rows a call, Q8 dense layers and head, Q4 DSpark draft,
 7 draft rows a round, confidence threshold 0.5, cost-aware rows), measured 2026-12-08 (K2) and 2026-12-09 (K2.5).
 Greedy decoding; tok/s counted after the first token. In these runs the expert slices were streamed at load from a
-USB disk on a fifth machine (`FETCH_HOST`), and K2's dense tensors came from Ergo-TFQ-3.00's non-MoE shards (the same
-bytes as the release's `dense/`, checked). Raw files: [`results/`](results).
+USB disk on a fifth machine (`FETCH_HOST`); K2's dense tensors came from Ergo-TFQ-3.00's non-MoE shards (the same
+bytes as the release's `dense/`, checked) and K2.5's `dense/` from the same USB disk through a range server. The K2.5
+serves ran engine `fa43d1ea`, which only adds a reconnect to that remote dense read (not used by this recipe's local
+rank folders, so not in patch 0004; same kernels). Raw files: [`results/`](results).
 
-**Engine benchmark at 16K context** (`scripts/bench_gen.sh`, one load, each prompt from position 0, 128 new tokens):
+**TFQ-3.00 vs K2 vs K2.5** (engine rows: `scripts/bench_gen.sh` at 16K, one load, each prompt from position 0, 128
+new tokens; API rows: `scripts/apibench.py`, 300 streamed tokens, thinking on, on the long-context serve;
+[`results/k25/RESULTS-k25.md`](results/k25/RESULTS-k25.md)):
 
 | | TFQ-3.00 (v1.1 recipe, reference) | **K2** | **K2.5** |
 |---|---:|---:|---:|
-| DSpark, prose (mean of 5 requests) | 23.2–23.7 tok/s | **25.7** tok/s | 24.6 tok/s (22.2–28.5) |
-| DSpark, code (mean of 3 requests) | 32.5–32.8 tok/s | **35.9** tok/s | 33.5 tok/s (22.3–42.5) |
+| Routed bits | 3.0 | 2.0 | 2.5 (mixed 2/2.5/3/4 per projection) |
+| Perplexity vs TFQ-3.00, all / prose / code / chat | 2.015 (reference) | +7.5 / +10.7 / +4.8 / +0.9 % | **+3.8 / +6.4 / +1.6 / +0.03 %** |
+| Top-1 agreement with TFQ-3.00 | – | 0.898 | **0.923** |
+| Plain decode (no draft), 16K | ~18.1 tok/s | **20.7–21.1** tok/s | 19.0–19.6 tok/s |
+| DSpark, prose (mean of 5 requests), 16K | 23.2–23.7 tok/s | **25.7** tok/s | 24.6 tok/s (22.2–28.5) |
+| DSpark, code (mean of 3 requests), 16K | 32.5–32.8 tok/s | **35.9** tok/s | 33.5 tok/s (22.3–42.5) |
 | DSpark, summarise a 2,048-token document | 30.0–30.6 tok/s | 30.4 tok/s | 30.7 tok/s |
-| Plain decode (no draft) | ~18.1 tok/s | **20.7–21.1** tok/s | 19.0–19.6 tok/s |
-| Time to first token, 2,048 tokens | 3.16–3.46 s | **3.26–3.31 s** | 4.40 s ¹ |
-| Time to first token, 16,383 tokens | 26.4–26.9 s | 27.3–27.4 s; **26.5 s** with `ERGO_FA2` | 37.6 s ¹ |
-| Peak MemAvailable drop a node (limit 105 GiB) | 104.6–104.9 GiB | **72.4–72.5 GiB** | 88.6–89.5 GiB |
-| Max context in 105 GiB | 16K | **1M** | ~800K (est.) |
+| API prose / code | 22.1–22.4 / 27.8–28.3 tok/s (16K) | **24.3–24.4 / 30.3–30.5** (1M serve) | 24.2–24.7 / 28.7–28.8 (640K serve) |
+| Time to first token, 2,048 / 16,383 tokens (engine, all levers) | 3.16–3.46 / 26.4–26.9 s | **3.26–3.31 / 26.5–27.4 s** | 4.40 / 37.6 s ¹ |
+| API time to first token, 2,009 / 12,929 tokens, cold | 3.52 / 19.2 s | – | 5.31 / 17.88 s |
+| API time to first token, 100K-token needle | – | **183.9 s** | 232.0 s |
+| Peak MemAvailable drop a node at 16K (limit 105 GiB) | 104.6–104.9 GiB | **72.4–72.5 GiB** | 88.6–89.5 GiB |
+| Max context in 105 GiB (measured) | 16K | **1M** (93.4–93.8 GiB) | 640K (101.5–102.2 GiB); 768K over (103.1–104.9 at load) |
+| Load time (slices streamed from a USB disk) | ~5 min (local NVMe) | ~25 min | ~42 min |
 
 ¹ One run each with every lever on ([`results/k25/k25a.sum`](results/k25/k25a.sum), runs 2 and 4); the levers-off
 runs took 5.58 s and 43.0 s. K2.5's prompts are about 35 % slower than K2's; not investigated yet.
 
-- **Exact levers.** Every lever (`ERGO_PP`, `ERGO_WIRE_BF16`, `ERGO_SHARED_PIECES=4`, `ERGO_FA2`, `ERGO_ATTN_LONG`)
-  gives the same token sequence and residual hash as without it, on K2 and on K2.5, and all four ranks agree. DSpark
-  is lossless: the same tokens as plain greedy decoding.
+- **Every lever is hash-exact on K2.5** (and on K2): all off, all on, and each of `ERGO_SHARED_PIECES=4`, `ERGO_PP`,
+  `ERGO_WIRE_BF16`, `ERGO_FA2` and `ERGO_ATTN_LONG` alone give the same 128-step residual hash (2k and 16k prompts),
+  and all four ranks agree. DSpark is lossless: the same tokens as plain greedy decoding, for every prompt.
 - K2 is faster than TFQ-3.00 at decode (fewer bytes a token) and needs 32 GiB less a node; K2.5 has 25 % more expert
   bytes than K2 (79.83 vs 64.08 GiB a rank).
 
@@ -77,9 +87,20 @@ needle request: time to first token 183.9 s, then 21.4 tok/s, 3/3 codes
 came back after a power cycle). Time to first token near 1M is estimated at about 70–85 minutes (a fit to the 100K
 and 450K runs).
 
-**K2.5 at 768K: in progress, not yet measured.** The estimate from K2's growth is ~99 GiB a node at 768K and ~109 GiB
-at 1M (over the limit), so 768K is the largest context to try; the 768K load and its 100K and ~450K needles were
-running when this was published. Until they are measured, serve K2.5 at 16K (the preset).
+**K2.5 at long context** ([`results/k25/RESULTS-k25.md`](results/k25/RESULTS-k25.md)):
+
+- **768K (786,432) does not fit.** Right after the load, before any prompt, the memory drop was 103.1–104.9 GiB a
+  node (96.97 GiB of device buffers a rank) and the 104.8 GiB guard stopped the ranks.
+- **640K (655,360) fits:** 101.5–101.8 GiB a node after the load, at most 102.2 GiB after the 100K needle. This is the
+  K2.5 long-context preset (`ERGO_CONTEXT=655360`).
+- API on the 640K serve: prose 24.2–24.7 tok/s, code 28.7–28.8 tok/s; cold time to first token 5.31 s (2,009
+  tokens) and 17.88 s (12,929 tokens) ([`results/k25/s640.apibench.txt`](results/k25/s640.apibench.txt)).
+- 100K-token needle (99,573 tokens): time to first token 232 s, then 19.4 tok/s, 3/3 codes
+  ([`results/k25/s640.n100k.txt`](results/k25/s640.n100k.txt)).
+- **450K needle: not measured.** A node hang during long prefill, under investigation: one node dropped off the
+  network about 15 minutes into the 450K prefill (its last memory reading 101.8 GiB, not memory), and the ranks
+  stopped by fail-fast. The same kind of hang ended K2's 900K request.
+- Load time about 42 minutes (slices and `dense/` streamed from a USB disk).
 
 **Quality** (teacher-forced on real text with the same engine: 4 WikiText-2 passages, 2 Python standard-library
 files, 2 UltraChat conversations, 256 tokens each; 3 forced answers of 128 tokens;
@@ -95,15 +116,18 @@ files, 2 UltraChat conversations, 256 tokens each; 3 forced answers of 128 token
 | Top-1 agreement with TFQ-3.00 / KL(TFQ-3.00 ‖ x) | – | 0.898 / 0.162 | **0.923 / 0.113** |
 
 So: **K2** is the long-context and lowest-memory choice (1M measured); **K2.5** is closer to TFQ-3.00 in quality,
-needs 16 GiB more a node and has slower prompts; **TFQ-3.00** (the sister recipe) is still the most accurate, at 16K.
+needs 16 GiB more a node, has slower prompts and reaches 640K; **TFQ-3.00** (the sister recipe) is still the most
+accurate, at 16K.
 
-**About "38 tok/s prose, 50 tok/s decode" reports.** A post on X reported K2.5 on four Sparks at about 38 tok/s on
-prose and 50 tok/s decode. That is not verified here and its setup (engine, draft, prompts, context, sampling) is
-unknown to us. Measured here on K2.5: DSpark prose 24.6 tok/s (mean; best request 28.5), code 33.5 (best 42.5),
-plain 19.3; on K2 prose 25.7, code 35.9 (best request 42.7). Our cost fit of this engine (draft 8.9 ms + verify 34.7 ms
-+ 13.5 ms a verified row) puts 50 tok/s out of reach of the current DSpark draft
-([`docs/K25-FORMAT.md`](docs/K25-FORMAT.md) §4, estimate). Kindling's "DFlash" drafter in the k2.5 branch is the same
-network as `Amazon-FMR/Ergo-dspark` (byte-identical config and tensor set), stored as 4-bit trellis.
+**About the higher community numbers.** The 140.9 tok/s code, 55.6 tok/s plain and 88.6 tok/s overnight figures for
+Ergo K2.5 published at [nates.build/ergo-1t](https://nates.build/ergo-1t) (thanks to its author) come from a single
+workstation with **4x RTX PRO 6000 Blackwell Max-Q** GPUs running Tessera v0.6.3, with the same exlr8 k2.5 weights
+and Kindling's 1.70 GiB K4 DSpark drafter. That is not a DGX Spark result; no DGX Spark result of 38 tok/s prose or
+50 tok/s decode is known to us. Measured here on four Sparks, K2.5: DSpark prose 24.6 tok/s (mean; best request
+28.5), code 33.5 (best 42.5), plain 19.3; K2: prose 25.7, code 35.9 (best request 42.7). Our cost fit of this engine
+on the Sparks (draft 8.9 ms + verify 34.7 ms + 13.5 ms a verified row) puts 50 tok/s out of reach of the current
+DSpark draft here ([`docs/K25-FORMAT.md`](docs/K25-FORMAT.md) §4, estimate). Kindling's drafter in the k2.5 branch is
+the same network as `Amazon-FMR/Ergo-dspark` (byte-identical config and tensor set), stored as 4-bit trellis.
 
 ## What you need
 
@@ -117,7 +141,7 @@ network as `Amazon-FMR/Ergo-dspark` (byte-identical config and tensor set), stor
 - **Disk on the controller (staging):** K2 about 290 GiB of downloads (k2 experts 253 GiB, index 0.9 GiB, `dense/`
   31.8 GiB, shared K4 tensors 4 GiB, fetched by HTTP range) + 256 GiB of slices; K2.5 about 351 GiB + 320 GiB. The
   downloads can be deleted after slicing, the slices after placing.
-- **Memory:** a loaded rank takes 72–94 GiB (K2, by context) or ~89 GiB (K2.5 at 16K) of a Spark; keep other programs
+- **Memory:** a loaded rank takes 72–94 GiB (K2, by context) or 89–102 GiB (K2.5, 16K to 640K) of a Spark; keep other programs
   and big copies off the Sparks while the model is loaded.
 - **A controller** that reaches the Sparks by ssh without a password (one of the Sparks works, and it is the natural
   place to build, download and slice), with bash, curl, rsync and python3 (+ `python3-venv`). `ulimit -l unlimited`
@@ -198,7 +222,8 @@ and K2.5:
 - DSpark (`ERGO_SPEC=<draft dir>`, `ERGO_SPEC_FMT=q4`, `ERGO_SPEC_ROWS=7`, `ERGO_SPEC_CONF=0.5`,
   `ERGO_SPEC_ADAPT=1`): the draft is split over the ranks like the target; verify rows chosen by expected accepted
   tokens over a measured cost table. Only greedy requests (temperature 0) are drafted.
-- `ERGO_CONTEXT`: the prompt plus the reply; default 1,048,576 for K2 and 16,384 for K2.5 (`cluster.env`).
+- `ERGO_CONTEXT`: the prompt plus the reply; default 1,048,576 for K2 and 655,360 for K2.5 (`cluster.env`; the 16K
+  engine numbers were measured with `ERGO_CONTEXT=16384`).
 - `ERGO_MEM_FLOOR_GIB=8`: a rank ends itself if its node's MemAvailable falls under 8 GiB.
 
 ## Known issues
@@ -207,10 +232,12 @@ and K2.5:
   any node's MemAvailable drop passes 104.8 GiB; it never fired in the K2 and K2.5 runs here, it did end a K3 run at
   1,024 prompt rows) and keep other GPU programs, big file copies and anything that fills the page cache off the
   Sparks while the model is loaded.
-- **K2.5 above 16K is not measured yet** (768K estimated at ~99 GiB a node; 1M does not fit).
-- **A rank's node hung once** during a 900K-token K2 prefill (no panic, GPU error or OOM in its log, memory 93.5 GiB);
-  the 1M-context needle is therefore not measured. 100K and 450K needles passed at 1M / 512K loads.
-- **Prompts are slow at long context**: 100K tokens take about 3 minutes, 450K about 23 minutes (K2).
+- **K2.5 tops out at 640K**: 768K's load alone reached 103.1–104.9 GiB a node. At 640K the margin is ~3 GiB.
+- **A node hang during long prefill, under investigation**: a node dropped off the network twice during very long
+  prefills (K2 900K at 93.5 GiB, K2.5 450K at 101.8 GiB; no panic, GPU error or OOM in its log). So K2's 900K/1M-scale
+  needle and K2.5's 450K needle are not measured. 100K needles passed on both; K2's 450K passed at a 512K load.
+- **Prompts are slow at long context**: 100K tokens take about 3 minutes (K2) or 4 minutes (K2.5), 450K about 23
+  minutes (K2).
 - **No prebuilt binary**; build with `scripts/build.sh` (one per recipe).
 - Load times above are with slices streamed from a USB disk; from local NVMe they were not measured.
 - One request at a time; the prompt cache holds one conversation.
@@ -249,6 +276,9 @@ and K2.5:
 
 ## Changelog
 
+- **v1.0.1** (2026-12-10): final K2.5 results: 768K does not fit, 640K measured (memory, API speed and TTFT, 100K
+  needle), the K2.5 preset is now 655,360; the full TFQ-3.00 / K2 / K2.5 table; corrected the community-number note
+  (those figures are from a 4x RTX PRO 6000 workstation, [nates.build/ergo-1t](https://nates.build/ergo-1t)).
 - **v1.0** (2026-12-09): K2 (patches 0001–0003 = engine `ergo-exlr8` @ `9fa54788`, code only) with all TFQ-3.00
   levers ported, long-context decode attention and FA2, measured to 1M; K2.5 (patches 0001–0004 = `ergo-exlr8-k25`
   @ `af7fb44b`, code only), measured at 16K. Patch comments differ from those commits only where lab hostnames and

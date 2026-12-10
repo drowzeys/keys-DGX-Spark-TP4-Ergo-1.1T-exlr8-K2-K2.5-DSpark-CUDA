@@ -17,7 +17,7 @@ paths are generalised. Nothing else is changed.
 | `s1m.api.jsonl`, `s1m.mkpeaks` | the 1M API serve: the 100K needle request (3/3), then the 900K request that ended when rank 3's node hung (tracebacks are the client's) |
 | `quality_tfq3_vs_exlr8k2.txt`, `quality_tfq3_vs_exlr8k3.txt` | teacher-forced quality: **A = Ergo-TFQ-3.00, B = exlr8 K2 / K3** |
 
-## K2.5 (`k25/`, engine branch ergo-exlr8-k25: binary 81a16a70 = code of af7fb44b = patches 0001-0004)
+## K2.5 (`k25/`, engine branch ergo-exlr8-k25: binary 81a16a70 = code of af7fb44b = patches 0001-0004; serves: fa43d1ea, which adds only a reconnect to the remote dense read)
 
 | file | what |
 |---|---|
@@ -26,6 +26,9 @@ paths are generalised. Nothing else is changed.
 | `k25q.sum` | the quality load: plain forced decodes of the quality set |
 | `k25a.peak`, `k25q.peak`, `k25a.mkpeaks` | memory: per-node peak drop from the 0.5 s sampler and from the guard |
 | `quality_tfq3_vs_k25.txt` | teacher-forced quality: **A = Ergo-TFQ-3.00, B = exlr8 K2.5** |
+| `RESULTS-k25.md` | the K2.5 report: 16K run, quality, the 768K load over the limit, the 640K serve, the three-way table |
+| `s768.mkpeaks` | the 768K load: the guard's peak drop a node when it stopped the ranks |
+| `s640.mkpeaks`, `s640.apibench.txt`, `s640.n100k.txt`, `s640.n450k.txt` | the 640K serve: memory, API speed and TTFT, the 100K needle (3/3), the 450K needle request that ended when a node hung (traceback is the client's) |
 
 The quality sets (all three files): 4 WikiText-2 test passages, 2 Python standard-library files, 2 UltraChat
 conversations (256 tokens each) and 3 forced-answer texts (128 tokens), the same engine, greedy, teacher-forced.

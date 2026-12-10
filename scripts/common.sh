@@ -15,9 +15,9 @@ read -r -a HOSTS <<< "$RANK_HOSTS"
 N=${#HOSTS[@]}
 [ "$N" -eq 4 ] || { echo "RANK_HOSTS must name four Sparks (found $N)"; exit 1; }
 H0=${HOSTS[0]}
-# context: the preset's unless cluster.env sets it (k2: 1M, measured; k25: 16K, measured; 768K experimental)
+# context: the preset's unless cluster.env sets it (k2: 1M, measured; k25: 640K = 655360, measured; 768K does not fit)
 if [ -z "${ERGO_CONTEXT:-}" ]; then
-  if [ "$CKPT" = k2 ]; then ERGO_CONTEXT=1048576; else ERGO_CONTEXT=16384; fi
+  if [ "$CKPT" = k2 ]; then ERGO_CONTEXT=1048576; else ERGO_CONTEXT=655360; fi
 fi
 : "${ERGO_HOME:=ergo}" "${ERGO_HTTP_PORT:=8401}" "${ERGO_CTL_PORT:=8189}" "${ERGO_CHUNK:=1024}"
 # a path on a Spark: absolute as given, else under the login's home directory (left for the remote shell to expand)

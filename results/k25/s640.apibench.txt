@@ -1,0 +1,7 @@
+prose pass 0: 24.21 tok/s over 300 tokens (TTFT 0.31 s)
+prose pass 1: 24.68 tok/s over 300 tokens (TTFT 0.93 s)
+code pass 0: 28.80 tok/s over 300 tokens (TTFT 1.14 s)
+code pass 1: 28.80 tok/s over 300 tokens (TTFT 0.98 s)
+code pass 1: 28.67 tok/s over 300 tokens (TTFT 0.93 s)
+TTFT prompt 2009 tokens: 5.31 s
+TTFT prompt 12929 tokens: 17.88 s
