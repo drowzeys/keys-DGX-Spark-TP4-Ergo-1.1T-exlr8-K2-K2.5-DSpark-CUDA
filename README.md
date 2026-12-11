@@ -29,11 +29,13 @@ folders, start and stop the four ranks and benchmark them, and the measured resu
 [TensorFold](https://github.com/ashhart/TensorFold).** The main-branch quant was computed on
 [Campfire](https://campfire.kindlingai.dev) by its contributors (keys among them).
 
-## Fastest K2.5 settings
+## Fastest settings
 
-The K2.5 recipe's defaults (`scripts/common.sh` with `CKPT=k25`; set by `scripts/serve.sh` and `scripts/bench_gen.sh`)
-are the fastest measured DSpark settings: the draft packed as **Q8** instead of Q4, **8** verify rows, adaptive rows
-on, confidence 0.5:
+Both recipes' defaults (`scripts/common.sh`; set by `scripts/serve.sh` and `scripts/bench_gen.sh`) are the fastest
+measured DSpark settings: the draft packed as **Q8** instead of Q4, adaptive rows on, confidence 0.5; **8** verify rows
+on K2.5 and **7** on K2.
+
+**K2.5:**
 
 ```bash
 ERGO_SPEC_FMT=q8
@@ -47,8 +49,27 @@ DSpark prose **25.64** tok/s, code **35.13** tok/s (Q4, 7 rows, the v1.0 setting
 the Q8 draft (Q8 with 7 rows: 25.48 / 34.80); 8 rows over 7 adds +0.6 % prose / +0.9 % code in a single run, within
 noise. Adaptive rows off was best on code (35.56) but worst on prose (24.73), so it stays on. The Q8 draft takes
 +0.35 GiB a rank. Back to v1.0's settings: `ERGO_SPEC_FMT=q4 ERGO_SPEC_ROWS=7` (environment or `cluster.env`).
-The 640K serve with the Q8 draft is being verified now (expected ~+0.35 GiB over Q4's ≤102.2 GiB); no 640K Q8
-number is claimed yet. K2 keeps the Q4 draft and 7 rows (Q8 not measured on K2).
+On the 640K serve, the Q8 draft with 8 rows peaked at 101.92–102.57 GiB a node (Q4: ≤102.2).
+
+**K2:**
+
+```bash
+ERGO_SPEC_FMT=q8
+ERGO_SPEC_ROWS=7
+ERGO_SPEC_ADAPT=1
+ERGO_SPEC_CONF=0.5
+```
+
+Measured at 16K, the same 8 prompts ([`results/k2/k2q8.sum`](results/k2/k2q8.sum)): DSpark prose **26.1** tok/s, code
+**37.3** tok/s with the Q8 draft (Q4: 25.7 / 35.9). This is a cross-day comparison: Q4 is from 2026-12-08, Q8 from
+2026-12-10, same harness and prompts. 7 rows was picked from the data: 8 rows gave prose 26.07 / code 37.00 against
+7 rows' 26.06 / 37.26 in the same load. Exact (every DSpark hash equals its plain hash, all four ranks agree); plain
+decode 20.7–21.2 tok/s; +0.35 GiB a rank (16K peak 72.71–72.79 GiB). Back to v1.0's settings on either recipe:
+`ERGO_SPEC_FMT=q4 ERGO_SPEC_ROWS=7`.
+
+**Engine benchmark vs API numbers.** The engine-benchmark rows (`scripts/bench_gen.sh`: 16K load, fixed token-id
+prompts, 128 new tokens) and the API rows (`scripts/apibench.py` through the front end: chat template, streaming, 300
+tokens, on the long-context serve) are different methods. Compare within one method, not across.
 
 ## Measured
 
@@ -72,17 +93,18 @@ new tokens; API rows: `scripts/apibench.py`, 300 streamed tokens, thinking on, o
 | Perplexity vs TFQ-3.00, all / prose / code / chat | 2.015 (reference) | +7.5 / +10.7 / +4.8 / +0.9 % | **+3.8 / +6.4 / +1.6 / +0.03 %** |
 | Top-1 agreement with TFQ-3.00 | – | 0.898 | **0.923** |
 | Plain decode (no draft), 16K | ~18.1 tok/s | **20.7–21.1** tok/s | 19.0–19.6 tok/s |
-| DSpark, prose (mean of 5 requests), 16K | 23.2–23.7 tok/s | **25.7** tok/s | **25.64** (Q8, 8 rows); 25.48 (Q8, 7 rows); Q4: 24.6 (22.2–28.5) |
-| DSpark, code (mean of 3 requests), 16K | 32.5–32.8 tok/s | **35.9** tok/s | **35.13** (Q8, 8 rows); 34.80 (Q8, 7 rows); Q4: 33.5 (22.3–42.5) |
-| DSpark, summarise a 2,048-token document | 30.0–30.6 tok/s | 30.4 tok/s | 33.47 (Q8, 7 rows); Q4: 30.0–31.8 |
-| API prose / code | 22.1–22.4 / 27.8–28.3 tok/s (16K) | **24.3–24.4 / 30.3–30.5** (1M serve) | 24.2–24.7 / 28.7–28.8 (640K serve, Q4 draft) |
+| DSpark, prose (mean of 5 requests), 16K | 23.2–23.7 tok/s | **26.1** (Q8, 7 rows); Q4: 25.7 ² | **25.64** (Q8, 8 rows); 25.48 (Q8, 7 rows); Q4: 24.6 (22.2–28.5) |
+| DSpark, code (mean of 3 requests), 16K | 32.5–32.8 tok/s | **37.3** (Q8, 7 rows); Q4: 35.9 ² | **35.13** (Q8, 8 rows); 34.80 (Q8, 7 rows); Q4: 33.5 (22.3–42.5) |
+| DSpark, summarise a 2,048-token document | 30.0–30.6 tok/s | 31.7–31.8 (Q8); Q4: 30.4 | 33.47 (Q8, 7 rows); Q4: 30.0–31.8 |
+| API prose / code (a different method, see above) | 22.1–22.4 / 27.8–28.3 tok/s (16K) | **24.3–24.4 / 30.3–30.5** (1M serve, Q4 draft) | 640K serve: Q8 draft, 8 rows 23.72 / 24.80 prose, 30.59 / 30.62 code; Q4 draft 24.21 / 24.68 prose, 28.80 code |
 | Time to first token, 2,048 / 16,383 tokens (engine, all levers) | 3.16–3.46 / 26.4–26.9 s | **3.26–3.31 / 26.5–27.4 s** | 4.40 / 37.6 s ¹ |
 | API time to first token, 2,009 / 12,929 tokens, cold | 3.52 / 19.2 s | – | 5.31 / 17.88 s |
 | API time to first token, 100K-token needle | – | **183.9 s** | 232.0 s |
-| Peak MemAvailable drop a node at 16K (limit 105 GiB) | 104.6–104.9 GiB | **72.4–72.5 GiB** | Q4 draft 88.6–89.5 GiB; Q8 88.93–89.00 |
+| Peak MemAvailable drop a node at 16K (limit 105 GiB) | 104.6–104.9 GiB | **Q4 draft 72.4–72.5 GiB**; Q8 72.71–72.79 | Q4 draft 88.6–89.5 GiB; Q8 88.93–89.00 |
 | Max context in 105 GiB (measured) | 16K | **1M** (93.4–93.8 GiB) | 640K (101.5–102.2 GiB); 768K over (103.1–104.9 at load) |
 | Load time (slices streamed from a USB disk) | ~5 min (local NVMe) | ~25 min | ~42 min |
 
+² K2 Q4 measured 2026-12-08, Q8 2026-12-10: a cross-day comparison, same harness and prompts.
 ¹ One run each with every lever on ([`results/k25/k25a.sum`](results/k25/k25a.sum), runs 2 and 4); the levers-off
 runs took 5.58 s and 43.0 s. K2.5's prompts are about 35 % slower than K2's; not investigated yet.
 
@@ -146,7 +168,7 @@ Ergo K2.5 published at [nates.build/ergo-1t](https://nates.build/ergo-1t) (thank
 workstation with **4x RTX PRO 6000 Blackwell Max-Q** GPUs running Tessera v0.6.3, with the same exlr8 k2.5 weights
 and Kindling's 1.70 GiB K4 DSpark drafter. That is not a DGX Spark result; no DGX Spark result of 38 tok/s prose or
 50 tok/s decode is known to us. Measured here on four Sparks, K2.5: DSpark prose 25.64 tok/s, code 35.13 (Q8 draft,
-8 rows; best request 45.2), plain 19.3–19.9; K2: prose 25.7, code 35.9 (best request 42.7). Our cost fit of this
+8 rows; best request 45.2), plain 19.3–19.9; K2: prose 26.1, code 37.3 (Q8 draft, 7 rows; best request 43.3). Our cost fit of this
 engine on the Sparks (draft 8.9 ms + verify 34.7 ms + 13.5 ms a verified row) puts 50 tok/s out of reach of the
 current DSpark draft here ([`docs/K25-FORMAT.md`](docs/K25-FORMAT.md) §4, estimate).
 
@@ -247,7 +269,7 @@ and K2.5:
 - Long context (`ERGO_ATTN_LONG=1024`): decode and verify attention of the global layers in key ranges of 1,024
   once a row has more than 16 × 1,024 keys (one block a key/value head and range for its 8 query heads), merged over
   the row's own ranges only; below that the same bits as the 16-way split kernel.
-- DSpark (`ERGO_SPEC=<draft dir>`; K2: `ERGO_SPEC_FMT=q4 ERGO_SPEC_ROWS=7`; K2.5: `ERGO_SPEC_FMT=q8
+- DSpark (`ERGO_SPEC=<draft dir>`; K2: `ERGO_SPEC_FMT=q8 ERGO_SPEC_ROWS=7`; K2.5: `ERGO_SPEC_FMT=q8
   ERGO_SPEC_ROWS=8`; both `ERGO_SPEC_CONF=0.5 ERGO_SPEC_ADAPT=1`): the draft is split over the ranks like the target; verify rows chosen by expected accepted
   tokens over a measured cost table. Only greedy requests (temperature 0) are drafted.
 - `ERGO_CONTEXT`: the prompt plus the reply; default 1,048,576 for K2 and 655,360 for K2.5 (`cluster.env`; the 16K
@@ -304,6 +326,9 @@ and K2.5:
 
 ## Changelog
 
+- **v1.0.3** (2026-12-10): K2 defaults to the Q8 draft, 7 rows (16K: prose 25.7 → 26.1, code 35.9 → 37.3 tok/s,
+  cross-day; exact; +0.35 GiB a rank); K2.5 640K serve with the Q8 draft measured (API prose 23.72 / 24.80, code
+  30.59 / 30.62 tok/s; peaks 101.92–102.57 GiB); note that engine-benchmark and API numbers are different methods.
 - **v1.0.2** (2026-12-10): K2.5 defaults to the fastest measured draft settings (Q8 draft, 8 rows, adaptive on,
   conf 0.5): DSpark prose 24.61 → 25.64, code 33.52 → 35.13 tok/s at 16K, exact, +0.35 GiB a rank; Q8 results and
   the Kindling K4 drafter note; `ERGO_SPEC_*` overridable from the environment or `cluster.env`. Same patches.

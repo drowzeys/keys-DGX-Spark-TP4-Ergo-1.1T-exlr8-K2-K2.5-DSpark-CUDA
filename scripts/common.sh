@@ -35,10 +35,10 @@ on() { ssh -o ConnectTimeout=8 -o BatchMode=yes "$(login "$1")" "$2" < /dev/null
 # (ERGO_ATTN_LONG=1024: key ranges of 1,024 once a row has more than 16 x 1,024 keys; same bits below that) and the
 # FA2 prompt attention variant (ERGO_FA2, same bits).
 ENGINE_ENV="ERGO_FMT=q8 ERGO_HEAD_FMT=q8 ERGO_GATHER_REDUCE=1 ERGO_SPLIT=1 ERGO_SPLIT_UP=8 ERGO_SPLIT_DOWN=8 ERGO_GRAPH=1 ERGO_PICK_BATCH=1024 ERGO_MEM_FLOOR_GIB=8 ERGO_CHUNK=$ERGO_CHUNK ERGO_CONTEXT=$ERGO_CONTEXT TF_TP_MAILBOX_MAX_KB=1024 ERGO_TFQ5_MMA=1 ERGO_XCHG=1 ERGO_OVERLAP=1 ERGO_ROUTER8=1 ERGO_MMA_PF=1 ERGO_XCHG_GROUP=1 ERGO_QMM2=1 ERGO_ATTN_OVERLAP=1 ERGO_FUSE_PACK=1 ERGO_SHARED_EARLY=1 ERGO_ATTN_FA=1 ERGO_GSQ_ASYNC=1 ERGO_GATHER16=1 ERGO_MMA_LDSM=1 ERGO_SHARED_OVL=1 ERGO_EMB_CACHE=256 ERGO_EMB_BCAST=1 ERGO_EMB_WARM_OWN=1 ERGO_EMB_SKIP0=1 ERGO_VERIFY_GROUP=1 ERGO_SPEC_TRIM=1 ERGO_QMM3=1 ERGO_PDL=1 ERGO_FUSE_NORM=1 ERGO_PP=1 ERGO_WIRE_BF16=1 ERGO_SHARED_PIECES=4 ERGO_ATTN_LONG=1024 ERGO_FA2=1 ERGO_X8=1"
-# DSpark draft defaults, the fastest measured a recipe: k2 Q4 draft, 7 rows; k25 Q8 draft, 8 rows (README, "Fastest K2.5
-# settings"); both adaptive rows on, confidence 0.5. ERGO_SPEC_FMT / _ROWS / _CONF / _ADAPT (environment or cluster.env)
-# override them, e.g. ERGO_SPEC_FMT=q4 ERGO_SPEC_ROWS=7 for K2.5's v1.0 settings.
-if [ "$CKPT" = k25 ]; then _SF=q8; _SR=8; else _SF=q4; _SR=7; fi
+# DSpark draft defaults, the fastest measured a recipe (README, "Fastest settings"): k2 Q8 draft, 7 rows; k25 Q8 draft,
+# 8 rows; both adaptive rows on, confidence 0.5. ERGO_SPEC_FMT / _ROWS / _CONF / _ADAPT (environment or cluster.env)
+# override them, e.g. ERGO_SPEC_FMT=q4 ERGO_SPEC_ROWS=7 for v1.0's settings.
+if [ "$CKPT" = k25 ]; then _SF=q8; _SR=8; else _SF=q8; _SR=7; fi
 if [ -n "$DRAFT_DIR" ]; then
   ENGINE_ENV="$ENGINE_ENV ERGO_SPEC=$(rpath "$DRAFT_DIR") ERGO_SPEC_FMT=${ERGO_SPEC_FMT:-$_SF} ERGO_SPEC_ROWS=${ERGO_SPEC_ROWS:-$_SR} ERGO_SPEC_CONF=${ERGO_SPEC_CONF:-0.5} ERGO_SPEC_ADAPT=${ERGO_SPEC_ADAPT:-1}"
 fi
